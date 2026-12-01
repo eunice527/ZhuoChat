@@ -1,0 +1,231 @@
+// !$*UTF8*$!
+{
+"archiveVersion" = "1";
+"classes" = {
+};
+"objectVersion" = "56";
+"objects" = {
+"1896A57BD988086939DBE137" = {
+"isa" = "PBXFileReference";
+"lastKnownFileType" = "sourcecode.swift";
+"path" = "AudioPlayback.swift";
+"sourceTree" = "<group>";
+};
+"415576AF84380C5298032EC4" = {
+"isa" = "PBXBuildFile";
+"fileRef" = "1896A57BD988086939DBE137";
+};
+"5A94577CE448455815701060" = {
+"isa" = "PBXFileReference";
+"lastKnownFileType" = "sourcecode.swift";
+"path" = "Backend.swift";
+"sourceTree" = "<group>";
+};
+"6F7837BF6C1AEA388F615D37" = {
+"isa" = "PBXBuildFile";
+"fileRef" = "5A94577CE448455815701060";
+};
+"B974C6821FA5FE8924E87234" = {
+"isa" = "PBXFileReference";
+"lastKnownFileType" = "sourcecode.swift";
+"path" = "ChatAppearance.swift";
+"sourceTree" = "<group>";
+};
+"2CCF17AB13F0D07B7D504824" = {
+"isa" = "PBXBuildFile";
+"fileRef" = "B974C6821FA5FE8924E87234";
+};
+"CBC82D2F31A4CD1B4BF5F2DD" = {
+"isa" = "PBXFileReference";
+"lastKnownFileType" = "sourcecode.swift";
+"path" = "ChatScreen.swift";
+"sourceTree" = "<group>";
+};
+"2525EE0E1ED40E926676EA63" = {
+"isa" = "PBXBuildFile";
+"fileRef" = "CBC82D2F31A4CD1B4BF5F2DD";
+};
+"86D8364897D092654A87E164" = {
+"isa" = "PBXFileReference";
+"lastKnownFileType" = "sourcecode.swift";
+"path" = "ChatStore.swift";
+"sourceTree" = "<group>";
+};
+"7C4120CA5AC4FC3BE8DBB9FB" = {
+"isa" = "PBXBuildFile";
+"fileRef" = "86D8364897D092654A87E164";
+};
+"6FCB59B1298DEC3851C80DFF" = {
+"isa" = "PBXFileReference";
+"lastKnownFileType" = "sourcecode.swift";
+"path" = "MessageComposer.swift";
+"sourceTree" = "<group>";
+};
+"7B86BD38627705916DE95797" = {
+"isa" = "PBXBuildFile";
+"fileRef" = "6FCB59B1298DEC3851C80DFF";
+};
+"FF961EDF955F2067B1BCFCBD" = {
+"isa" = "PBXFileReference";
+"lastKnownFileType" = "sourcecode.swift";
+"path" = "ZhuoChatApp.swift";
+"sourceTree" = "<group>";
+};
+"B8E01901C2308242FDE5C41A" = {
+"isa" = "PBXBuildFile";
+"fileRef" = "FF961EDF955F2067B1BCFCBD";
+};
+"25A6634263C1B1F6FC4697A0" = {
+"isa" = "PBXGroup";
+"children" = (
+"1896A57BD988086939DBE137",
+"5A94577CE448455815701060",
+"B974C6821FA5FE8924E87234",
+"CBC82D2F31A4CD1B4BF5F2DD",
+"86D8364897D092654A87E164",
+"6FCB59B1298DEC3851C80DFF",
+"FF961EDF955F2067B1BCFCBD",
+);
+"path" = "Sources";
+"sourceTree" = "<group>";
+};
+"A172CEDCAE47474B615C54D5" = {
+"isa" = "PBXFileReference";
+"explicitFileType" = "wrapper.application";
+"includeInIndex" = "0";
+"path" = "ZhuoChat.app";
+"sourceTree" = "BUILT_PRODUCTS_DIR";
+};
+"0A3E27B8CA818264D75C8D81" = {
+"isa" = "PBXGroup";
+"name" = "Products";
+"children" = (
+"A172CEDCAE47474B615C54D5",
+);
+"sourceTree" = "<group>";
+};
+"0D6E4079E36703EBD37C0072" = {
+"isa" = "PBXGroup";
+"children" = (
+"25A6634263C1B1F6FC4697A0",
+"0A3E27B8CA818264D75C8D81",
+);
+"sourceTree" = "<group>";
+};
+"878A52FC5FF6A57D50B7B870" = {
+"isa" = "PBXSourcesBuildPhase";
+"files" = (
+"415576AF84380C5298032EC4",
+"6F7837BF6C1AEA388F615D37",
+"2CCF17AB13F0D07B7D504824",
+"2525EE0E1ED40E926676EA63",
+"7C4120CA5AC4FC3BE8DBB9FB",
+"7B86BD38627705916DE95797",
+"B8E01901C2308242FDE5C41A",
+);
+"buildActionMask" = "2147483647";
+"runOnlyForDeploymentPostprocessing" = "0";
+};
+"6C7EFF6369083C8E1F2B1994" = {
+"isa" = "XCBuildConfiguration";
+"name" = "Debug";
+"buildSettings" = {
+"PRODUCT_BUNDLE_IDENTIFIER" = "org.example.ZhuoChat";
+"PRODUCT_NAME" = "ZhuoChat";
+"SWIFT_VERSION" = "5.0";
+"GENERATE_INFOPLIST_FILE" = "NO";
+"INFOPLIST_FILE" = "Support/Info.plist";
+"TARGETED_DEVICE_FAMILY" = "1";
+"CODE_SIGN_STYLE" = "Automatic";
+"SUPPORTED_PLATFORMS" = "iphoneos iphonesimulator";
+"LD_RUNPATH_SEARCH_PATHS" = "$(inherited) @executable_path/Frameworks";
+};
+};
+"DD75E2CB1C510A828AC72D96" = {
+"isa" = "XCBuildConfiguration";
+"name" = "Release";
+"buildSettings" = {
+"PRODUCT_BUNDLE_IDENTIFIER" = "org.example.ZhuoChat";
+"PRODUCT_NAME" = "ZhuoChat";
+"SWIFT_VERSION" = "5.0";
+"GENERATE_INFOPLIST_FILE" = "NO";
+"INFOPLIST_FILE" = "Support/Info.plist";
+"TARGETED_DEVICE_FAMILY" = "1";
+"CODE_SIGN_STYLE" = "Automatic";
+"SUPPORTED_PLATFORMS" = "iphoneos iphonesimulator";
+"LD_RUNPATH_SEARCH_PATHS" = "$(inherited) @executable_path/Frameworks";
+};
+};
+"DA6C49DB5A7137BA75102BE3" = {
+"isa" = "XCConfigurationList";
+"buildConfigurations" = (
+"6C7EFF6369083C8E1F2B1994",
+"DD75E2CB1C510A828AC72D96",
+);
+"defaultConfigurationName" = "Release";
+"defaultConfigurationIsVisible" = "0";
+};
+"34A04005BCAF206EEC990BD9" = {
+"isa" = "PBXNativeTarget";
+"buildConfigurationList" = "DA6C49DB5A7137BA75102BE3";
+"buildPhases" = (
+"878A52FC5FF6A57D50B7B870",
+);
+"buildRules" = (
+);
+"dependencies" = (
+);
+"name" = "ZhuoChat";
+"productName" = "ZhuoChat";
+"productReference" = "A172CEDCAE47474B615C54D5";
+"productType" = "com.apple.product-type.application";
+};
+"73EBF6644258C120893E685D" = {
+"isa" = "XCBuildConfiguration";
+"name" = "Debug";
+"buildSettings" = {
+"SDKROOT" = "iphoneos";
+"IPHONEOS_DEPLOYMENT_TARGET" = "17.0";
+"CLANG_ENABLE_MODULES" = "YES";
+"SWIFT_OPTIMIZATION_LEVEL" = "-Onone";
+};
+};
+"0B0C687DF8B6B8DC790B519C" = {
+"isa" = "XCBuildConfiguration";
+"name" = "Release";
+"buildSettings" = {
+"SDKROOT" = "iphoneos";
+"IPHONEOS_DEPLOYMENT_TARGET" = "17.0";
+"CLANG_ENABLE_MODULES" = "YES";
+"SWIFT_OPTIMIZATION_LEVEL" = "-O";
+};
+};
+"187B327489003FCA55B00C62" = {
+"isa" = "XCConfigurationList";
+"buildConfigurations" = (
+"73EBF6644258C120893E685D",
+"0B0C687DF8B6B8DC790B519C",
+);
+"defaultConfigurationName" = "Release";
+"defaultConfigurationIsVisible" = "0";
+};
+"244210E48437B6556980A702" = {
+"isa" = "PBXProject";
+"buildConfigurationList" = "187B327489003FCA55B00C62";
+"compatibilityVersion" = "Xcode 14.0";
+"developmentRegion" = "en";
+"knownRegions" = (
+"en",
+"Base",
+);
+"mainGroup" = "0D6E4079E36703EBD37C0072";
+"productRefGroup" = "0A3E27B8CA818264D75C8D81";
+"projectDirPath" = "";
+"projectRoot" = "";
+"targets" = (
+"34A04005BCAF206EEC990BD9",
+);
+};
+};
+"rootObject" = "244210E48437B6556980A702";
+}

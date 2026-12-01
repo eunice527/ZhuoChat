@@ -1,0 +1,430 @@
+import Foundation
+import Combine
+
+struct PendingMessage: Codable {
+    let conversationID: String
+    let messageID: String
+    let text: String
+    var attachmentFile: String? = nil
+    var filename: String? = nil
+    var mimeType: String? = nil
+    // Older caches decode without this field. A definite 4xx or local-file
+    // error needs an explicit user retry rather than an endless automatic loop.
+    var automaticRetryBlocked: Bool? = nil
+}
+
+private struct PendingConversation: Codable {
+    let id: String
+    var selectWhenReady: Bool
+    var automaticRetryBlocked: Bool
+}
+
+private struct CacheSnapshot: Codable {
+    var server: String
+    var conversations: [Conversation]
+    var messages: [String: [ChatMessage]]
+    // Only a history page can advance this cursor. An HTTP send receipt may
+    // arrive before earlier replies that still need to be downloaded.
+    var messageCursors: [String: Int]?
+    // Optional so caches from older app versions remain readable.
+    var activities: [String: [ActivityEvent]]?
+    var selectedID: String?
+    var pending: PendingMessage?
+    var pendingConversation: PendingConversation?
+}
+
+@MainActor
+final class ChatStore: ObservableObject {
+    @Published var server: String = UserDefaults.standard.string(forKey: "serverURL") ?? ""
+    @Published var conversations: [Conversation] = []
+    @Published var selectedID: String?
+    @Published var messages: [ChatMessage] = []
+    @Published var activities: [ActivityEvent] = []
+    @Published var pending: PendingMessage?
+    @Published var busy = false
+    @Published var connectionText = "未连接"
+    @Published var errorText: String?
+    @Published var activitySyncWarning: String?
+    private var cache: [String: [ChatMessage]] = [:]
+    private var messageCursors: [String: Int] = [:]
+    private var activityCache: [String: [ActivityEvent]] = [:]
+    private var syncing = false
+    private var pendingConversation: PendingConversation?
+    private var conversationListVersion: UInt64 = 0
+    // Ignore responses from requests started before connection settings changed.
+    private var connectionVersion: UInt64 = 0
+    private var statusPollOffset = 0
+
+    init() { loadCache() }
+
+    var configured: Bool { backend() != nil }
+
+    private var cacheURL: URL? {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("ZhuoChat", isDirectory: true)
+            .appendingPathComponent("messages.json")
+    }
+
+    private func loadCache() {
+        guard let url = cacheURL, let data = try? Data(contentsOf: url),
+              let saved = try? JSONDecoder().decode(CacheSnapshot.self, from: data),
+              saved.server == server else { return }
+        conversations = saved.conversations
+        cache = saved.messages
+        messageCursors = saved.messageCursors ?? saved.messages.mapValues { $0.map(\.seq).max() ?? 0 }
+        activityCache = saved.activities ?? [:]
+        selectedID = saved.selectedID
+        pending = saved.pending
+        pendingConversation = saved.pendingConversation
+        if let selectedID {
+            messages = cache[selectedID] ?? []
+            activities = activityCache[selectedID] ?? []
+        }
+    }
+
+    @discardableResult
+    private func saveCache() -> Bool {
+        guard let url = cacheURL else {
+            errorText = "本机缓存不可用，无法安全保存待发送消息。"
+            return false
+        }
+        let snapshot = CacheSnapshot(server: server, conversations: conversations,
+                                     messages: cache, messageCursors: messageCursors, activities: activityCache,
+                                     selectedID: selectedID, pending: pending,
+                                     pendingConversation: pendingConversation)
+        do {
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(),
+                                                     withIntermediateDirectories: true)
+            let data = try JSONEncoder().encode(snapshot)
+            try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            return true
+        } catch {
+            errorText = "本机缓存保存失败，待发送的消息不会自动送出。"
+            return false
+        }
+    }
+
+    private func backend() -> Backend? {
+        let raw = server.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: raw), Backend.isAllowedServerURL(url) else { return nil }
+        let token = Credentials.load()
+        guard !token.isEmpty else { return nil }
+        return Backend(baseURL: url, token: token)
+    }
+
+    func saveSettings(server newServer: String, token: String) throws {
+        let trimmedServer = newServer.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: trimmedServer), Backend.isAllowedServerURL(url) else {
+            throw APIError(message: "请填写完整的 HTTPS 服务器地址；仅本机测试可使用 localhost HTTP。")
+        }
+        guard !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw APIError(message: "请填写连接凭证")
+        }
+        if server != trimmedServer && pending != nil {
+            throw APIError(message: "还有一条消息等待确认。请先重试，或停止这条消息的本机重试，再更换地址。")
+        }
+        let trimmedToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        let tokenChanged = Credentials.load() != trimmedToken
+        try Credentials.save(trimmedToken)
+        connectionVersion &+= 1
+        if tokenChanged, var item = pending {
+            // A corrected credential may resolve a previous authorization error.
+            item.automaticRetryBlocked = false
+            pending = item
+        }
+        if tokenChanged { pendingConversation?.automaticRetryBlocked = false }
+        if server != trimmedServer {
+            conversations = []; cache = [:]; activityCache = [:]; selectedID = nil
+            messageCursors = [:]
+            messages = []; activities = []; pending = nil; pendingConversation = nil
+            activitySyncWarning = nil
+        }
+        server = trimmedServer
+        UserDefaults.standard.set(server, forKey: "serverURL")
+        connectionText = "准备连接"
+        errorText = nil
+        saveCache()
+    }
+
+    func refreshConversations() async {
+        guard let backend = backend() else { connectionText = "请先设置连接"; return }
+        let version = connectionVersion
+        conversationListVersion &+= 1
+        let listVersion = conversationListVersion
+        do {
+            let received = try await backend.conversations()
+            guard version == connectionVersion, listVersion == conversationListVersion,
+                  !Task.isCancelled else { return }
+            conversations = received
+            if selectedID == nil, pendingConversation == nil, let first = received.first { select(first) }
+            connectionText = "已连接"
+            saveCache()
+            await retryOutbox()
+        } catch {
+            guard version == connectionVersion, listVersion == conversationListVersion,
+                  !Task.isCancelled else { return }
+            connectionText = (error as? APIError)?.message ?? "暂时无法连接"
+        }
+    }
+
+    func select(_ conversation: Conversation) {
+        // A late creation acknowledgement must respect a subsequent choice.
+        pendingConversation?.selectWhenReady = false
+        display(conversation)
+        saveCache()
+    }
+
+    private func display(_ conversation: Conversation) {
+        selectedID = conversation.conversationID
+        activitySyncWarning = nil
+        messages = cache[conversation.conversationID] ?? []
+        activities = activityCache[conversation.conversationID] ?? []
+    }
+
+    @discardableResult
+    func createConversation(automatic: Bool = false) async -> Bool {
+        guard let backend = backend(), !busy else { return false }
+        if automatic {
+            guard let intent = pendingConversation, !intent.automaticRetryBlocked else { return false }
+        } else if pendingConversation == nil {
+            pendingConversation = PendingConversation(id: UUID().uuidString.lowercased(),
+                                                      selectWhenReady: true, automaticRetryBlocked: false)
+        } else {
+            pendingConversation?.selectWhenReady = true
+            pendingConversation?.automaticRetryBlocked = false
+        }
+        guard let intent = pendingConversation, saveCache() else { return false }
+        let version = connectionVersion
+        busy = true
+        defer { busy = false }
+        do {
+            let conversation = try await backend.createConversation(id: intent.id)
+            guard version == connectionVersion, !Task.isCancelled,
+                  let current = pendingConversation, current.id == intent.id else { return false }
+            conversationListVersion &+= 1
+            if !conversations.contains(where: { $0.id == conversation.id }) {
+                conversations.insert(conversation, at: 0)
+            }
+            pendingConversation = nil
+            if current.selectWhenReady { display(conversation) }
+            guard saveCache() else { pendingConversation = current; return false }
+            connectionText = "已连接"
+            errorText = nil
+            return current.selectWhenReady
+        } catch {
+            guard version == connectionVersion, !Task.isCancelled,
+                  pendingConversation?.id == intent.id else { return false }
+            let mayRetry = (error as? APIError)?.retryable ?? (error is URLError)
+            pendingConversation?.automaticRetryBlocked = !mayRetry
+            errorText = mayRetry ? "新会话尚未确认，连接恢复后会继续。" : error.localizedDescription
+            saveCache()
+            return false
+        }
+    }
+
+    private func retryOutbox() async {
+        if pending != nil { _ = await retryPending(automatic: true) }
+        guard !Task.isCancelled else { return }
+        if pendingConversation != nil { await createConversation(automatic: true) }
+    }
+
+    func refreshMessages() async {
+        guard !syncing, let conversationID = selectedID, let backend = backend() else { return }
+        let version = connectionVersion
+        syncing = true
+        defer { syncing = false }
+        let cursor = messageCursors[conversationID] ?? 0
+        do {
+            let result = try await backend.messages(conversationID: conversationID, after: cursor)
+            guard version == connectionVersion, !Task.isCancelled else { return }
+            var all = cache[conversationID] ?? []
+            var existing = Set(all.map(\.messageID))
+            all.append(contentsOf: result.messages.filter { existing.insert($0.messageID).inserted })
+            // Rotate through pending statuses rather than letting five older
+            // unanswered turns permanently starve newer messages.
+            let unresolved = all.filter { $0.role == "user" && ($0.status == "queued" || $0.status == "dispatching" || $0.status == "dispatched" || $0.status == "processing") }
+            if !unresolved.isEmpty {
+                let start = statusPollOffset % unresolved.count
+                let count = min(5, unresolved.count)
+                for offset in 0..<count {
+                    let candidate = unresolved[(start + offset) % unresolved.count]
+                    if let updated = try? await backend.message(messageID: candidate.messageID),
+                       let index = all.firstIndex(where: { $0.messageID == candidate.messageID }) {
+                        all[index] = updated
+                    }
+                    guard version == connectionVersion, !Task.isCancelled else { return }
+                }
+                statusPollOffset = (start + count) % unresolved.count
+            } else {
+                statusPollOffset = 0
+            }
+            // Sending can finish while the detail requests above are suspended.
+            all.append(contentsOf: (cache[conversationID] ?? []).filter { existing.insert($0.messageID).inserted })
+            all.sort { $0.seq < $1.seq }
+            cache[conversationID] = all
+            messageCursors[conversationID] = max(cursor, result.nextCursor)
+            if selectedID == conversationID { messages = all }
+            // Activity has its own cursor; an unavailable event endpoint must
+            // not mark ordinary chat disconnected.
+            let eventCursor = (activityCache[conversationID] ?? []).map(\.seq).max() ?? 0
+            if let result = try? await backend.events(conversationID: conversationID, after: eventCursor) {
+                guard version == connectionVersion, !Task.isCancelled else { return }
+                var allEvents = activityCache[conversationID] ?? []
+                var known = Set(allEvents.map(\.eventID))
+                allEvents.append(contentsOf: result.events.filter { known.insert($0.eventID).inserted })
+                allEvents.sort { $0.seq < $1.seq }
+                activityCache[conversationID] = allEvents
+                if selectedID == conversationID {
+                    activities = allEvents
+                    activitySyncWarning = nil
+                }
+            } else if version == connectionVersion, !Task.isCancelled, selectedID == conversationID {
+                activitySyncWarning = "过程同步暂时不可用，记录可能不完整。"
+            }
+            guard version == connectionVersion, !Task.isCancelled else { return }
+            connectionText = "已连接"
+            saveCache()
+            // A successful request shows that connectivity has returned. The
+            // original message ID is reused, so the server can deduplicate it.
+            await retryOutbox()
+        } catch {
+            guard version == connectionVersion, !Task.isCancelled else { return }
+            connectionText = "暂时无法连接"
+        }
+    }
+
+    func enqueue(_ text: String) -> Bool {
+        guard pending == nil, !busy, let conversationID = selectedID else { return false }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        guard text.unicodeScalars.count <= 10_000 else {
+            errorText = "消息太长，请分成几条发送。"
+            return false
+        }
+        pending = PendingMessage(conversationID: conversationID, messageID: UUID().uuidString.lowercased(), text: text)
+        // Never send a new ID before it can survive an app restart. Keep
+        // the user's draft in the composer if it could not be saved.
+        guard saveCache() else { pending = nil; return false }
+        Task { _ = await retryPending() }
+        return true
+    }
+
+    func audioData(mediaID: String) async throws -> Data {
+        try await mediaData(mediaID: mediaID)
+    }
+
+    func mediaData(mediaID: String) async throws -> Data {
+        guard let backend = backend() else { throw APIError(message: "请先设置连接") }
+        let version = connectionVersion
+        let data = try await backend.media(mediaID: mediaID)
+        guard version == connectionVersion, !Task.isCancelled else { throw CancellationError() }
+        return data
+    }
+
+    private func pendingFileURL(_ message: PendingMessage) -> URL? {
+        guard let file = message.attachmentFile, UUID(uuidString: file) != nil,
+              let directory = cacheURL?.deletingLastPathComponent() else { return nil }
+        return directory.appendingPathComponent("outgoing", isDirectory: true).appendingPathComponent(file)
+    }
+
+    func sendAttachment(data: Data, filename: String, mimeType: String) async {
+        guard pending == nil, !busy, let conversationID = selectedID else { return }
+        guard !data.isEmpty, data.count <= 25 * 1024 * 1024 else {
+            errorText = "文件不能为空，大小不能超过 25 MB。"
+            return
+        }
+        let id = UUID().uuidString.lowercased()
+        var message = PendingMessage(conversationID: conversationID, messageID: id, text: filename)
+        message.attachmentFile = id
+        message.filename = filename
+        message.mimeType = mimeType
+        guard let url = pendingFileURL(message) else { errorText = "无法保存待发送的文件"; return }
+        do {
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            pending = message
+            guard saveCache() else {
+                pending = nil
+                try? FileManager.default.removeItem(at: url)
+                return
+            }
+            _ = await retryPending()
+        } catch {
+            errorText = "无法在手机上准备这个文件，请再试一次。"
+        }
+    }
+
+    func stopRetrying() {
+        guard let item = pending else { return }
+        pending = nil
+        errorText = nil
+        guard saveCache() else { pending = item; return }
+        if let url = pendingFileURL(item) { try? FileManager.default.removeItem(at: url) }
+    }
+    func retryPending(automatic: Bool = false) async -> Bool {
+        guard let item = pending, let backend = backend(), !busy else { return false }
+        if automatic && item.automaticRetryBlocked == true { return false }
+        // In particular, do not send when persisting the outgoing ID failed.
+        guard saveCache() else { return false }
+        let version = connectionVersion
+        busy = true
+        defer { busy = false }
+        do {
+            var outgoingFile: URL?
+            let receipt: SendResult
+            if item.attachmentFile != nil {
+                guard let url = pendingFileURL(item), let filename = item.filename,
+                      let data = try? Data(contentsOf: url) else {
+                    throw APIError(message: "手机上找不到待发送的文件")
+                }
+                receipt = try await backend.sendAttachment(conversationID: item.conversationID, messageID: item.messageID,
+                                                     data: data, filename: filename,
+                                                     mimeType: item.mimeType ?? "application/octet-stream")
+                outgoingFile = url
+            } else {
+                receipt = try await backend.send(conversationID: item.conversationID, messageID: item.messageID, text: item.text)
+            }
+            guard version == connectionVersion, pending?.messageID == item.messageID, !Task.isCancelled else { return false }
+            guard receipt.message.conversationID == item.conversationID,
+                  receipt.message.messageID == item.messageID, receipt.message.role == "user" else {
+                throw APIError(message: "电脑端回复的消息编号不匹配，请检查连接。")
+            }
+            var history = cache[item.conversationID] ?? []
+            if !history.contains(where: { $0.messageID == item.messageID }) {
+                history.append(receipt.message)
+                history.sort { $0.seq < $1.seq }
+                cache[item.conversationID] = history
+                if selectedID == item.conversationID { messages = history }
+            }
+            pending = nil
+            // Persist the acknowledgement before deleting a local attachment.
+            // If this fails, keep both the ID and file for a safe retry.
+            guard saveCache() else {
+                pending = item
+                return false
+            }
+            if let outgoingFile { try? FileManager.default.removeItem(at: outgoingFile) }
+            errorText = nil
+            // A slow history refresh must not hold the keyboard after the ACK.
+            Task { await refreshMessages() }
+            return true
+        } catch {
+            guard version == connectionVersion, pending?.messageID == item.messageID, !Task.isCancelled else { return false }
+            var updated = item
+            if let error = error as? APIError {
+                updated.automaticRetryBlocked = !error.retryable
+                errorText = error.retryable ? "发送结果尚未确认，连接恢复后会重试。" : error.message
+            } else if error is URLError {
+                updated.automaticRetryBlocked = false
+                connectionText = "暂时无法连接"
+                errorText = "发送结果尚未确认，连接恢复后会重试。"
+            } else {
+                updated.automaticRetryBlocked = true
+                errorText = "发送未完成，请检查消息或文件后重试。"
+            }
+            pending = updated
+            saveCache()
+            return false
+        }
+    }
+}
