@@ -804,7 +804,7 @@ struct SettingsScreen: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section("连接电脑") {
+                Section {
                     TextField("https://服务器地址", text: $server)
                         .textInputAutocapitalization(.never)
                         .keyboardType(.URL)
@@ -812,10 +812,12 @@ struct SettingsScreen: View {
                     SecureField("连接凭证", text: $token)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
+                } header: {
+                    Text("连接电脑")
                 } footer: {
                     Text("凭证保存在本机钥匙串中。需要远程连接时，请使用可访问的安全地址。")
                 }
-                Section("聊天外观") {
+                Section {
                     ColorPicker("系统颜色", selection: colorBinding(\.systemHex, fallback: .systemTeal), supportsOpacity: false)
                     ColorPicker("聊天背景颜色", selection: colorBinding(\.backgroundHex, fallback: .systemBackground), supportsOpacity: false)
                     PhotosPicker(selection: $selectedPhoto, matching: .images) {
@@ -837,6 +839,8 @@ struct SettingsScreen: View {
                         Text("气泡圆角")
                         Slider(value: $appearance.bubbleRadius, in: 0...28)
                     }
+                } header: {
+                    Text("聊天外观")
                 } footer: {
                     Text("系统颜色用于按钮、链接和其他控件。外观更改会立即保存在这台手机，背景照片优先于背景颜色。")
                 }
