@@ -149,7 +149,7 @@
 "isa" = "XCBuildConfiguration";
 "name" = "Debug";
 "buildSettings" = {
-"PRODUCT_BUNDLE_IDENTIFIER" = "org.example.ZhuoChat";
+"PRODUCT_BUNDLE_IDENTIFIER" = "xyz.aefquan.zhuo";
 "PRODUCT_NAME" = "ZhuoChat";
 "SWIFT_VERSION" = "5.0";
 "GENERATE_INFOPLIST_FILE" = "NO";
@@ -166,7 +166,7 @@
 "isa" = "XCBuildConfiguration";
 "name" = "Release";
 "buildSettings" = {
-"PRODUCT_BUNDLE_IDENTIFIER" = "org.example.ZhuoChat";
+"PRODUCT_BUNDLE_IDENTIFIER" = "xyz.aefquan.zhuo";
 "PRODUCT_NAME" = "ZhuoChat";
 "SWIFT_VERSION" = "5.0";
 "GENERATE_INFOPLIST_FILE" = "NO";

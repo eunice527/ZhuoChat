@@ -11,7 +11,7 @@ targets:
       - path: Sources
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: org.example.ZhuoChat
+        PRODUCT_BUNDLE_IDENTIFIER: xyz.aefquan.zhuo
         PRODUCT_NAME: ZhuoChat
         SWIFT_VERSION: "5.0"
         GENERATE_INFOPLIST_FILE: NO
