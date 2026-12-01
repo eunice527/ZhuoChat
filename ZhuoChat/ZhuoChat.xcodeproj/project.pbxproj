@@ -5,6 +5,24 @@
 };
 "objectVersion" = "56";
 "objects" = {
+"AA00000000000000000000A1" = {
+"isa" = "PBXFileReference";
+"lastKnownFileType" = "folder.assetcatalog";
+"path" = "Assets.xcassets";
+"sourceTree" = "<group>";
+};
+"AA00000000000000000000A2" = {
+"isa" = "PBXBuildFile";
+"fileRef" = "AA00000000000000000000A1";
+};
+"AA00000000000000000000A3" = {
+"isa" = "PBXResourcesBuildPhase";
+"files" = (
+"AA00000000000000000000A2",
+);
+"buildActionMask" = "2147483647";
+"runOnlyForDeploymentPostprocessing" = "0";
+};
 "1896A57BD988086939DBE137" = {
 "isa" = "PBXFileReference";
 "lastKnownFileType" = "sourcecode.swift";
@@ -108,6 +126,7 @@
 "isa" = "PBXGroup";
 "children" = (
 "25A6634263C1B1F6FC4697A0",
+"AA00000000000000000000A1",
 "0A3E27B8CA818264D75C8D81",
 );
 "sourceTree" = "<group>";
@@ -139,6 +158,8 @@
 "CODE_SIGN_STYLE" = "Automatic";
 "SUPPORTED_PLATFORMS" = "iphoneos iphonesimulator";
 "LD_RUNPATH_SEARCH_PATHS" = "$(inherited) @executable_path/Frameworks";
+"ASSETCATALOG_COMPILER_APPICON_NAME" = "AppIcon";
+"ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME" = "AccentColor";
 };
 };
 "DD75E2CB1C510A828AC72D96" = {
@@ -154,6 +175,8 @@
 "CODE_SIGN_STYLE" = "Automatic";
 "SUPPORTED_PLATFORMS" = "iphoneos iphonesimulator";
 "LD_RUNPATH_SEARCH_PATHS" = "$(inherited) @executable_path/Frameworks";
+"ASSETCATALOG_COMPILER_APPICON_NAME" = "AppIcon";
+"ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME" = "AccentColor";
 };
 };
 "DA6C49DB5A7137BA75102BE3" = {
@@ -170,6 +193,7 @@
 "buildConfigurationList" = "DA6C49DB5A7137BA75102BE3";
 "buildPhases" = (
 "878A52FC5FF6A57D50B7B870",
+"AA00000000000000000000A3",
 );
 "buildRules" = (
 );
