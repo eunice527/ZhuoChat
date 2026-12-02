@@ -136,18 +136,17 @@ jobs:
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
         run: |
-          set -euo pipefail
+          set -eo pipefail
           mkdir -p "$HOME/.appstoreconnect/private_keys"
           cp "$RUNNER_TEMP/AuthKey.p8" "$HOME/.appstoreconnect/private_keys/AuthKey_${ASC_KEY_ID}.p8"
           IPA=$(ls "$RUNNER_TEMP"/export/*.ipa | head -1)
           echo "上传：$IPA"
           set +e
           OUT=$(xcrun altool --upload-app -f "$IPA" -t ios --apiKey "$ASC_KEY_ID" --apiIssuer "$ASC_ISSUER_ID" 2>&1)
-          RC=$?
           set -e
           echo "$OUT"
-          if [ $RC -ne 0 ] || ! echo "$OUT" | grep -q 'No errors uploading'; then
-            echo "::error::上传没有成功（altool 退出码 $RC）"
+          if ! echo "$OUT" | grep -q 'UPLOAD SUCCEEDED'; then
+            echo "::error::上传没有成功，看上面的 altool 输出"
             exit 1
           fi
 
