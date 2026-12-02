@@ -120,6 +120,17 @@ jobs:
             -authenticationKeyID "$ASC_KEY_ID" \
             -authenticationKeyIssuerID "$ASC_ISSUER_ID"
 
+      - name: 检查包里有没有图标
+        run: |
+          set -euo pipefail
+          IPA=$(ls "$RUNNER_TEMP"/export/*.ipa | head -1)
+          echo "包：$IPA"
+          unzip -l "$IPA" | grep -i 'AppIcon' | head -20 || true
+          if ! unzip -l "$IPA" | grep -qi 'AppIcon'; then
+            echo '::error::ipa 里找不到 AppIcon，上传必挂，先停'
+            exit 1
+          fi
+
       - name: 上传 TestFlight
         env:
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
@@ -130,8 +141,15 @@ jobs:
           cp "$RUNNER_TEMP/AuthKey.p8" "$HOME/.appstoreconnect/private_keys/AuthKey_${ASC_KEY_ID}.p8"
           IPA=$(ls "$RUNNER_TEMP"/export/*.ipa | head -1)
           echo "上传：$IPA"
-          xcrun altool --upload-app -f "$IPA" -t ios \
-            --apiKey "$ASC_KEY_ID" --apiIssuer "$ASC_ISSUER_ID"
+          set +e
+          OUT=$(xcrun altool --upload-app -f "$IPA" -t ios --apiKey "$ASC_KEY_ID" --apiIssuer "$ASC_ISSUER_ID" 2>&1)
+          RC=$?
+          set -e
+          echo "$OUT"
+          if [ $RC -ne 0 ] || ! echo "$OUT" | grep -q 'No errors uploading'; then
+            echo "::error::上传没有成功（altool 退出码 $RC）"
+            exit 1
+          fi
 
       - name: 留一份 ipa 给我自己
         if: always()
