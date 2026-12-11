@@ -5,10 +5,15 @@ import UniformTypeIdentifiers
 import ImageIO
 
 struct ChatScreen: View {
+    private enum FocusedField: Hashable {
+        case composer
+    }
+
     @EnvironmentObject private var store: ChatStore
     @EnvironmentObject private var appearance: ChatAppearance
     @Environment(\.scenePhase) private var scenePhase
     @State private var draft = ""
+    @FocusState private var focusedField: FocusedField?
     @State private var showSettings = false
     @State private var showConversations = false
     @State private var confirmStopRetrying = false
@@ -16,9 +21,10 @@ struct ChatScreen: View {
     @State private var revealedTranscripts: Set<String> = []
     @State private var showAttachments = false
     @State private var showFileImporter = false
-    @State private var showStickerNotice = false
+    @State private var showStickerPicker = false
     @State private var selectedAttachmentPhoto: PhotosPickerItem?
     @State private var attachmentConversationID: String?
+    @State private var stickerConversationID: String?
     @State private var selectedProcess: ProcessSelection?
 
     var body: some View {
@@ -93,12 +99,20 @@ struct ChatScreen: View {
                     .presentationDetents([.medium, .large])
                     .presentationDragIndicator(.visible)
             }
-            .onChange(of: store.selectedID) { _, _ in selectedProcess = nil }
+            .onChange(of: store.selectedID) { _, _ in
+                selectedProcess = nil
+                stickerConversationID = nil
+                showStickerPicker = false
+            }
             .sheet(isPresented: $showSettings) { SettingsScreen() }
             .sheet(isPresented: $showConversations) { ConversationsScreen() }
-            .alert("表情包正在接入", isPresented: $showStickerNotice) {
-                Button("好", role: .cancel) {}
-            } message: { Text("八条的面板在网页预览里可以试用，App 的真实发送还在制作。") }
+            .sheet(isPresented: $showStickerPicker, onDismiss: { stickerConversationID = nil }) {
+                StickerPicker { sticker in
+                    sendSticker(sticker)
+                }
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+            }
             .fileImporter(isPresented: $showFileImporter, allowedContentTypes: [.item], allowsMultipleSelection: false) { result in
                 switch result {
                 case .success(let urls):
@@ -224,6 +238,9 @@ struct ChatScreen: View {
                 }
                 .padding()
             }
+            .scrollDismissesKeyboard(.immediately)
+            .contentShape(Rectangle())
+            .onTapGesture { focusedField = nil }
             .background {
                 GeometryReader { geometry in
                     ZStack {
@@ -364,8 +381,13 @@ struct ChatScreen: View {
                     .foregroundStyle(.secondary)
             }
             HStack(alignment: .bottom) {
-                Button { showStickerNotice = true } label: { Image(systemName: "face.smiling") }
+                Button {
+                    stickerConversationID = store.selectedID
+                    focusedField = nil
+                    showStickerPicker = true
+                } label: { Image(systemName: "face.smiling") }
                     .accessibilityLabel("表情包")
+                    .disabled(store.pending != nil || store.busy)
                 Button {
                     if !showAttachments { attachmentConversationID = store.selectedID }
                     withAnimation { showAttachments.toggle() }
@@ -375,6 +397,12 @@ struct ChatScreen: View {
                 MessageComposer(
                     text: $draft,
                     isEnabled: !store.busy && store.pending == nil,
+                    isFocused: Binding(
+                        get: { focusedField == .composer },
+                        set: { isFocused in
+                            focusedField = isFocused ? .composer : nil
+                        }
+                    ),
                     onSend: sendDraft
                 )
             }
@@ -396,6 +424,25 @@ struct ChatScreen: View {
     private func sendDraft() {
         // The durable outgoing row owns the text, even if its ACK is lost.
         if store.enqueue(draft) { draft = "" }
+    }
+
+    private func sendSticker(_ sticker: ChatSticker) {
+        guard let target = stickerConversationID, store.selectedID == target else {
+            store.errorText = "会话已更换，请重新选择表情包。"
+            return
+        }
+        do {
+            let data = try sticker.imageData()
+            Task {
+                guard store.selectedID == target else {
+                    store.errorText = "会话已更换，请重新选择表情包。"
+                    return
+                }
+                await store.sendAttachment(data: data, filename: sticker.filename, mimeType: "image/jpeg")
+            }
+        } catch {
+            store.errorText = "表情包无法读取，请再试一次。"
+        }
     }
 
     private func importFile(_ url: URL) async {

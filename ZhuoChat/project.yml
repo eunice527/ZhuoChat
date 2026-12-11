@@ -10,6 +10,8 @@ targets:
     sources:
       - path: Sources
       - path: Assets.xcassets
+      - path: Resources/Stickers
+        buildPhase: resources
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: xyz.aefquan.zhuo
@@ -28,7 +30,7 @@ targets:
         CFBundleName: "$(PRODUCT_NAME)"
         CFBundlePackageType: "$(PRODUCT_BUNDLE_PACKAGE_TYPE)"
         CFBundleShortVersionString: "1.0"
-        CFBundleVersion: "1"
+        CFBundleVersion: "2"
         UILaunchScreen: {}
         CFBundleIconName: AppIcon
         UISupportedInterfaceOrientations:

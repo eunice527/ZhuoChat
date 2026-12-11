@@ -2,10 +2,11 @@ import SwiftUI
 import UIKit
 
 /// A multiline composer whose keyboard Return key sends the message.
-/// The keyboard accessory inserts a newline without consuming a place in the chat bar.
+/// Long-press the text view to insert a newline from its system edit menu.
 struct MessageComposer: View {
     @Binding var text: String
     var isEnabled: Bool
+    @Binding var isFocused: Bool
     var onSend: () -> Void
 
     var body: some View {
@@ -17,7 +18,12 @@ struct MessageComposer: View {
                     .padding(.top, 8)
                     .allowsHitTesting(false)
             }
-            SendingTextView(text: $text, isEnabled: isEnabled, onSend: onSend)
+            SendingTextView(
+                text: $text,
+                isEnabled: isEnabled,
+                isFocused: $isFocused,
+                onSend: onSend
+            )
         }
         .background(Color(uiColor: .secondarySystemBackground))
         .clipShape(RoundedRectangle(cornerRadius: 8))
@@ -29,6 +35,7 @@ struct MessageComposer: View {
 private struct SendingTextView: UIViewRepresentable {
     @Binding var text: String
     var isEnabled: Bool
+    @Binding var isFocused: Bool
     var onSend: () -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
@@ -45,16 +52,7 @@ private struct SendingTextView: UIViewRepresentable {
         view.returnKeyType = .send
         view.enablesReturnKeyAutomatically = false
         view.accessibilityLabel = "给琢发消息"
-        view.accessibilityHint = "键盘发送键发送消息；键盘上方的换行按钮插入新行。"
-
-        let toolbar = UIToolbar()
-        toolbar.sizeToFit()
-        toolbar.items = [
-            UIBarButtonItem(title: "换行", style: .plain,
-                            target: context.coordinator, action: #selector(Coordinator.insertNewline)),
-            UIBarButtonItem(barButtonSystemItem: .flexibleSpace, target: nil, action: nil)
-        ]
-        view.inputAccessoryView = toolbar
+        view.accessibilityHint = "键盘发送键发送消息；长按输入框可在编辑菜单中选择换行。"
         return view
     }
 
@@ -64,6 +62,14 @@ private struct SendingTextView: UIViewRepresentable {
         if view.markedTextRange == nil && view.text != text { view.text = text }
         view.isEditable = isEnabled
         view.accessibilityValue = text
+
+        if !isEnabled {
+            if view.isFirstResponder { view.resignFirstResponder() }
+        } else if isFocused && !view.isFirstResponder {
+            view.becomeFirstResponder()
+        } else if !isFocused && view.isFirstResponder {
+            view.resignFirstResponder()
+        }
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, uiView: UITextView, context: Context) -> CGSize? {
@@ -84,6 +90,23 @@ private struct SendingTextView: UIViewRepresentable {
             textView.invalidateIntrinsicContentSize()
         }
 
+        func textViewDidBeginEditing(_ textView: UITextView) {
+            parent.isFocused = true
+        }
+
+        func textViewDidEndEditing(_ textView: UITextView) {
+            parent.isFocused = false
+        }
+
+        func textView(_ textView: UITextView, editMenuForTextIn range: NSRange,
+                      suggestedActions: [UIMenuElement]) -> UIMenu? {
+            guard parent.isEnabled else { return UIMenu(children: suggestedActions) }
+            let insertNewline = UIAction(title: "换行", image: UIImage(systemName: "return")) { [weak self] _ in
+                self?.insertNewline()
+            }
+            return UIMenu(children: suggestedActions + [insertNewline])
+        }
+
         func textView(_ textView: UITextView, shouldChangeTextIn range: NSRange,
                       replacementText replacement: String) -> Bool {
             // Do not interpret the return used to complete an IME candidate as send.
@@ -96,7 +119,7 @@ private struct SendingTextView: UIViewRepresentable {
             return true
         }
 
-        @objc func insertNewline() {
+        private func insertNewline() {
             guard parent.isEnabled, let textView else { return }
             insertingNewline = true
             textView.insertText("\n")
