@@ -2,9 +2,10 @@ import SwiftUI
 import PhotosUI
 import UIKit
 import UniformTypeIdentifiers
-import ImageIO
 
 struct ChatScreen: View {
+    private static let messageListBottomID = "message-list-bottom"
+
     private enum FocusedField: Hashable {
         case composer
     }
@@ -16,13 +17,15 @@ struct ChatScreen: View {
     @FocusState private var focusedField: FocusedField?
     @State private var showSettings = false
     @State private var showConversations = false
-    @State private var confirmStopRetrying = false
+    @State private var pendingDiscardID: String?
     @StateObject private var audio = AudioPlayback()
     @State private var revealedTranscripts: Set<String> = []
     @State private var showAttachments = false
     @State private var showFileImporter = false
     @State private var showStickerPicker = false
     @State private var selectedAttachmentPhoto: PhotosPickerItem?
+    @State private var optimizingPhoto = false
+    @State private var sendOriginalPhoto = false
     @State private var attachmentConversationID: String?
     @State private var stickerConversationID: String?
     @State private var selectedProcess: ProcessSelection?
@@ -61,7 +64,7 @@ struct ChatScreen: View {
                     } actions: {
                         if let item = store.pending {
                             Text(item.text)
-                            Button("停止重试这条消息") { confirmStopRetrying = true }
+                            Button("放弃这条待发送内容") { pendingDiscardID = item.messageID }
                         }
                     }
                 } else if store.selectedID == nil {
@@ -88,11 +91,17 @@ struct ChatScreen: View {
                     Button("设置") { showSettings = true }
                 }
             }
-            .confirmationDialog("停止重试这条消息？", isPresented: $confirmStopRetrying, titleVisibility: .visible) {
-                Button("停止重试", role: .destructive) { store.stopRetrying() }
+            .confirmationDialog("放弃这条待发送内容？", isPresented: Binding(
+                get: { pendingDiscardID != nil },
+                set: { if !$0 { pendingDiscardID = nil } }
+            ), titleVisibility: .visible) {
+                Button("放弃发送", role: .destructive) {
+                    if let messageID = pendingDiscardID { store.stopRetrying(messageID: messageID) }
+                    pendingDiscardID = nil
+                }
                 Button("取消", role: .cancel) {}
             } message: {
-                Text("这只会停止本机重试，不会撤回可能已经送出的消息。")
+                Text("这只会放弃本机队列，不会撤回可能已经送出的消息。")
             }
             .sheet(item: $selectedProcess) { process in
                 ProcessSheet(selection: process)
@@ -103,6 +112,8 @@ struct ChatScreen: View {
                 selectedProcess = nil
                 stickerConversationID = nil
                 showStickerPicker = false
+                showAttachments = false
+                attachmentConversationID = nil
             }
             .sheet(isPresented: $showSettings) { SettingsScreen() }
             .sheet(isPresented: $showConversations) { ConversationsScreen() }
@@ -116,33 +127,34 @@ struct ChatScreen: View {
             .fileImporter(isPresented: $showFileImporter, allowedContentTypes: [.item], allowsMultipleSelection: false) { result in
                 switch result {
                 case .success(let urls):
-                    guard let url = urls.first else { return }
-                    Task { await importFile(url) }
+                    guard let url = urls.first, let target = attachmentConversationID else { return }
+                    let useOriginal = sendOriginalPhoto
+                    Task { await importFile(url, target: target, useOriginal: useOriginal) }
                 case .failure:
                     store.errorText = "无法选择这个文件，请再试一次。"
                 }
             }
             .onChange(of: selectedAttachmentPhoto) { _, item in
-                guard let item else { return }
+                guard let item, let target = attachmentConversationID else { return }
+                let useOriginal = sendOriginalPhoto
                 Task {
-                    defer { selectedAttachmentPhoto = nil }
+                    optimizingPhoto = true
+                    defer {
+                        selectedAttachmentPhoto = nil
+                        optimizingPhoto = false
+                    }
                     do {
                         guard let data = try await item.loadTransferable(type: Data.self) else {
                             throw APIError(message: "照片无法读取")
                         }
-                        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
-                              let identifier = CGImageSourceGetType(source) as String?,
-                              let type = UTType(identifier), type.conforms(to: .image),
-                              let ext = type.preferredFilenameExtension, let mime = type.preferredMIMEType else {
-                            throw APIError(message: "无法识别这张照片的格式")
-                        }
-                        let filename = "照片.\(ext)"
-                        guard let target = attachmentConversationID, store.selectedID == target else {
-                            throw APIError(message: "会话已更换，请重新选择照片。")
-                        }
-                        await store.sendAttachment(data: data, filename: filename,
-                                                   mimeType: mime)
-                    } catch { store.errorText = (error as? APIError)?.message ?? "照片无法读取，请再试一次。" }
+                        let photo = try await ChatPhotoOptimizer.prepareForUpload(data, sendOriginal: useOriginal)
+                        await store.sendAttachment(to: target, data: photo.data, filename: photo.filename,
+                                                   mimeType: photo.mimeType)
+                    } catch is CancellationError {
+                        // The picker or view disappeared; do not show an error for that.
+                    } catch {
+                        store.errorText = (error as? APIError)?.message ?? "照片无法读取，请再试一次。"
+                    }
                 }
             }
             // iOS can suspend an app in the background. Restart the poll as
@@ -181,32 +193,41 @@ struct ChatScreen: View {
                                     .frame(maxWidth: .infinity, alignment: .center)
                                     .id(message.messageID)
                             } else {
-                            VStack(alignment: .leading, spacing: 3) {
-                                HStack(alignment: .firstTextBaseline, spacing: 8) {
-                                    Text(message.role == "user" ? "我" : "琢")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                    if message.role == "assistant",
-                                       let process = processForMessage(message) {
-                                        processButton(process)
+                            HStack(alignment: .bottom, spacing: 8) {
+                                if message.role != "user" { messageAvatar(for: message) }
+                                VStack(alignment: message.role == "user" ? .trailing : .leading, spacing: 3) {
+                                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                                        Text(message.role == "user" ? "我" : "琢")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                        if message.role == "assistant",
+                                           let process = processForMessage(message) {
+                                            processButton(process)
+                                        }
                                     }
-                                }
-                                messageContent(message)
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 9)
-                                    .background {
-                                        RoundedRectangle(cornerRadius: CGFloat(appearance.bubbleRadius))
-                                            .fill(AppearanceColor.color(
-                                                message.role == "user" ? appearance.userBubbleHex : appearance.zhuoBubbleHex,
-                                                fallback: .secondarySystemBackground
-                                            ).opacity(appearance.bubbleOpacity))
+                                    messageContent(message)
+                                        .padding(.horizontal, 12)
+                                        .padding(.vertical, 9)
+                                        .background {
+                                            RoundedRectangle(cornerRadius: CGFloat(appearance.bubbleRadius))
+                                                .fill(AppearanceColor.color(
+                                                    message.role == "user" ? appearance.userBubbleHex : appearance.zhuoBubbleHex,
+                                                    fallback: .secondarySystemBackground
+                                                ).opacity(appearance.bubbleOpacity))
+                                        }
+                                        .frame(maxWidth: 320, alignment: message.role == "user" ? .trailing : .leading)
+                                    HStack(spacing: 5) {
+                                        if message.role == "user", let status = statusLabel(message.status) {
+                                            Text(status)
+                                        }
+                                        if let timestamp = messageTime(message.createdAt) {
+                                            Text(timestamp)
+                                        }
                                     }
-                                    .frame(maxWidth: 320, alignment: message.role == "user" ? .trailing : .leading)
-                                if message.role == "user", let status = statusLabel(message.status) {
-                                    Text(status)
-                                        .font(.caption2)
-                                        .foregroundStyle(.secondary)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
                                 }
+                                if message.role == "user" { messageAvatar(for: message) }
                             }
                             .frame(maxWidth: .infinity, alignment: message.role == "user" ? .trailing : .leading)
                             .id(message.messageID)
@@ -224,17 +245,30 @@ struct ChatScreen: View {
                     if let pending = store.pending, pending.conversationID == store.selectedID {
                         VStack(alignment: .leading, spacing: 5) {
                             Text(pending.text)
-                            Text("发送结果尚未确认")
+                            Text(pendingStatusText(pending))
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
-                            HStack {
-                                Button("重试") { Task { _ = await store.retryPending() } }
-                                Button("停止重试") { confirmStopRetrying = true }
+                            if store.queuedAfterCurrentCount > 0 {
+                                Text("后续 \(store.queuedAfterCurrentCount) 条会按顺序发送")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
                             }
-                            .disabled(store.busy)
+                            HStack {
+                                if store.activeDeliveryID == pending.messageID {
+                                    Button(pending.attachmentFile == nil ? "取消发送" : "取消上传") {
+                                        store.cancelActiveDelivery()
+                                    }
+                                }
+                                Button("重试") { Task { _ = await store.retryPending() } }
+                                    .disabled(store.isDelivering)
+                                Button("放弃") { pendingDiscardID = pending.messageID }
+                            }
                         }
                         .frame(maxWidth: .infinity, alignment: .trailing)
                     }
+                    Color.clear
+                        .frame(height: 1)
+                        .id(Self.messageListBottomID)
                 }
                 .padding()
             }
@@ -256,10 +290,48 @@ struct ChatScreen: View {
                     .frame(width: geometry.size.width, height: geometry.size.height)
                 }
             }
-            .onChange(of: store.messages.count) { _, _ in
-                if let id = store.messages.last?.messageID { proxy.scrollTo(id, anchor: .bottom) }
+            .task(id: store.selectedID) {
+                guard store.selectedID != nil else { return }
+                await Task.yield()
+                guard !Task.isCancelled else { return }
+                proxy.scrollTo(Self.messageListBottomID, anchor: .bottom)
+            }
+            .onChange(of: timelineItems.last?.id) { _, _ in
+                Task { @MainActor in
+                    await Task.yield()
+                    withAnimation {
+                        proxy.scrollTo(Self.messageListBottomID, anchor: .bottom)
+                    }
+                }
             }
         }
+    }
+
+    @ViewBuilder
+    private func messageAvatar(for message: ChatMessage) -> some View {
+        if message.role == "assistant", let avatar = appearance.avatarPhoto {
+            configuredAvatar(avatar, label: "琢的头像")
+        } else if message.role == "user", let avatar = appearance.userAvatarPhoto {
+            configuredAvatar(avatar, label: "我的头像")
+        } else {
+            Image(systemName: message.role == "user" ? "person.fill" : "sparkles")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(message.role == "user" ? appearance.systemColor : Color.secondary)
+                .frame(width: 32, height: 32)
+                .background(Color(uiColor: .secondarySystemBackground), in: Circle())
+                .overlay(Circle().stroke(Color(uiColor: .separator), lineWidth: 0.5))
+                .accessibilityLabel(message.role == "user" ? "我的头像" : "琢的头像")
+        }
+    }
+
+    private func configuredAvatar(_ avatar: UIImage, label: String) -> some View {
+        Image(uiImage: avatar)
+            .resizable()
+            .scaledToFill()
+            .frame(width: 32, height: 32)
+            .clipShape(Circle())
+            .overlay(Circle().stroke(Color(uiColor: .separator), lineWidth: 0.5))
+            .accessibilityLabel(label)
     }
 
     private func replyForActivity(_ event: ActivityEvent) -> ChatMessage? {
@@ -373,10 +445,31 @@ struct ChatScreen: View {
         default: return nil
         }
     }
+
+    private func messageTime(_ value: String) -> String? {
+        guard let date = processDate(value) else { return nil }
+        let calendar = Calendar.current
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "zh_CN")
+        if calendar.isDateInToday(date) {
+            formatter.dateFormat = "HH:mm"
+        } else if calendar.component(.year, from: date) == calendar.component(.year, from: Date()) {
+            formatter.dateFormat = "M月d日 HH:mm"
+        } else {
+            formatter.dateFormat = "yyyy年M月d日 HH:mm"
+        }
+        return formatter.string(from: date)
+    }
+
     private var composer: some View {
         VStack(alignment: .leading, spacing: 6) {
-            if store.pending != nil {
-                Text("有一条消息等待确认，请先返回原会话重试。")
+            if let pending = store.pending {
+                Text(composerQueueText(pending))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            if optimizingPhoto {
+                Text(sendOriginalPhoto ? "正在读取原图…" : "正在优化照片…")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -387,16 +480,16 @@ struct ChatScreen: View {
                     showStickerPicker = true
                 } label: { Image(systemName: "face.smiling") }
                     .accessibilityLabel("表情包")
-                    .disabled(store.pending != nil || store.busy)
+                    .disabled(store.busy)
                 Button {
                     if !showAttachments { attachmentConversationID = store.selectedID }
                     withAnimation { showAttachments.toggle() }
                 } label: { Image(systemName: "plus.circle") }
                     .accessibilityLabel(showAttachments ? "关闭附件" : "添加附件")
-                    .disabled(store.pending != nil || store.busy)
+                    .disabled(store.busy)
                 MessageComposer(
                     text: $draft,
-                    isEnabled: !store.busy && store.pending == nil,
+                    isEnabled: !store.busy,
                     isFocused: Binding(
                         get: { focusedField == .composer },
                         set: { isFocused in
@@ -408,14 +501,28 @@ struct ChatScreen: View {
             }
             if showAttachments {
                 HStack(spacing: 24) {
-                    PhotosPicker(selection: $selectedAttachmentPhoto, matching: .images) {
+                    PhotosPicker(
+                        selection: $selectedAttachmentPhoto,
+                        matching: .images,
+                        preferredItemEncoding: sendOriginalPhoto ? .current : .automatic
+                    ) {
                         Label("照片", systemImage: "photo")
                     }
                     Button { showFileImporter = true } label: { Label("文件", systemImage: "doc") }
+                    Button { sendOriginalPhoto.toggle() } label: {
+                        Label("原图", systemImage: sendOriginalPhoto ? "checkmark.square.fill" : "square")
+                    }
+                    .accessibilityLabel("发送原图")
+                    .accessibilityValue(sendOriginalPhoto ? "已勾选" : "未勾选")
                     Spacer()
                 }
-                .disabled(store.pending != nil || store.busy)
+                .disabled(store.busy || optimizingPhoto)
                 .padding(.vertical, 12)
+                if sendOriginalPhoto {
+                    Text("原图最大 25 MB，上传会更慢。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
         }
         .padding()
@@ -424,6 +531,28 @@ struct ChatScreen: View {
     private func sendDraft() {
         // The durable outgoing row owns the text, even if its ACK is lost.
         if store.enqueue(draft) { draft = "" }
+    }
+
+    private func pendingStatusText(_ pending: PendingMessage) -> String {
+        if store.activeDeliveryID == pending.messageID {
+            return pending.attachmentFile == nil ? "正在发送" : "照片正在上传"
+        }
+        if pending.automaticRetryBlocked == true {
+            return pending.attachmentFile == nil ? "等待重试或放弃" : "照片等待重试或放弃"
+        }
+        return "发送结果尚未确认"
+    }
+
+    private func composerQueueText(_ pending: PendingMessage) -> String {
+        let current = pending.attachmentFile == nil ? "一条消息" : "一张照片"
+        let location = pending.conversationID == store.selectedID ? "" : "另一段会话的"
+        let following = store.queuedAfterCurrentCount > 0
+            ? " 后面还有 \(store.queuedAfterCurrentCount) 条待发送。"
+            : ""
+        if store.activeDeliveryID == pending.messageID {
+            return "\(location)\(current)正在发送；你仍可继续输入，内容会按顺序排队。\(following)"
+        }
+        return "\(location)\(current)等待重试；你仍可继续输入，内容会按顺序排队。\(following)"
     }
 
     private func sendSticker(_ sticker: ChatSticker) {
@@ -438,29 +567,40 @@ struct ChatScreen: View {
                     store.errorText = "会话已更换，请重新选择表情包。"
                     return
                 }
-                await store.sendAttachment(data: data, filename: sticker.filename, mimeType: "image/jpeg")
+                await store.sendAttachment(to: target, data: data, filename: sticker.filename, mimeType: "image/jpeg")
             }
         } catch {
             store.errorText = "表情包无法读取，请再试一次。"
         }
     }
 
-    private func importFile(_ url: URL) async {
+    private func importFile(_ url: URL, target: String, useOriginal: Bool) async {
         let accessed = url.startAccessingSecurityScopedResource()
         defer { if accessed { url.stopAccessingSecurityScopedResource() } }
         do {
             let attributes = try url.resourceValues(forKeys: [.fileSizeKey, .contentTypeKey])
-            if let size = attributes.fileSize, size > 25 * 1024 * 1024 {
+            let type = attributes.contentType ?? UTType(filenameExtension: url.pathExtension) ?? .data
+            // A large image may become small enough after chat optimization;
+            // non-image files must still respect the server's 25 MB limit.
+            if let size = attributes.fileSize, size > 25 * 1024 * 1024, useOriginal || !type.conforms(to: .image) {
                 throw APIError(message: "文件大小不能超过 25 MB。")
             }
-            let data = try Data(contentsOf: url)
-            let type = attributes.contentType ?? UTType(filenameExtension: url.pathExtension) ?? .data
-            guard let target = attachmentConversationID, store.selectedID == target else {
-                throw APIError(message: "会话已更换，请重新选择文件。")
+            let data = try await readImportedFile(url)
+            if type.conforms(to: .image) {
+                let photo = try await ChatPhotoOptimizer.prepareForUpload(data, sendOriginal: useOriginal)
+                await store.sendAttachment(to: target, data: photo.data, filename: photo.filename,
+                                           mimeType: photo.mimeType)
+            } else {
+                await store.sendAttachment(to: target, data: data, filename: url.lastPathComponent,
+                                           mimeType: type.preferredMIMEType ?? "application/octet-stream")
             }
-            await store.sendAttachment(data: data, filename: url.lastPathComponent,
-                                       mimeType: type.preferredMIMEType ?? "application/octet-stream")
         } catch { store.errorText = (error as? APIError)?.message ?? "文件无法读取，请再试一次。" }
+    }
+
+    private func readImportedFile(_ url: URL) async throws -> Data {
+        try await Task.detached(priority: .utility) {
+            try Data(contentsOf: url, options: .mappedIfSafe)
+        }.value
     }
 }
 
@@ -847,6 +987,8 @@ struct SettingsScreen: View {
     @State private var token = ""
     @State private var error: String?
     @State private var selectedPhoto: PhotosPickerItem?
+    @State private var selectedAvatarPhoto: PhotosPickerItem?
+    @State private var selectedUserAvatarPhoto: PhotosPickerItem?
 
     var body: some View {
         NavigationStack {
@@ -870,10 +1012,28 @@ struct SettingsScreen: View {
                     PhotosPicker(selection: $selectedPhoto, matching: .images) {
                         Label("选择背景照片", systemImage: "photo")
                     }
+                    PhotosPicker(selection: $selectedAvatarPhoto, matching: .images) {
+                        Label("选择琢的头像", systemImage: "person.crop.circle")
+                    }
+                    PhotosPicker(selection: $selectedUserAvatarPhoto, matching: .images) {
+                        Label("选择我的头像", systemImage: "person.crop.circle.fill")
+                    }
                     if appearance.backgroundPhoto != nil {
                         Button("移除背景照片") {
                             do { try appearance.removePhoto(); selectedPhoto = nil }
                             catch { self.error = "无法移除背景照片" }
+                        }
+                    }
+                    if appearance.avatarPhoto != nil {
+                        Button("移除琢的头像") {
+                            do { try appearance.removeAvatar(); selectedAvatarPhoto = nil }
+                            catch { self.error = "无法移除琢的头像" }
+                        }
+                    }
+                    if appearance.userAvatarPhoto != nil {
+                        Button("移除我的头像") {
+                            do { try appearance.removeUserAvatar(); selectedUserAvatarPhoto = nil }
+                            catch { self.error = "无法移除我的头像" }
                         }
                     }
                     ColorPicker("我的气泡颜色", selection: colorBinding(\.userBubbleHex, fallback: .secondarySystemBackground), supportsOpacity: false)
@@ -917,6 +1077,28 @@ struct SettingsScreen: View {
                         }
                         try appearance.setPhoto(data: data)
                     } catch { self.error = "无法加载背景照片，请再试一次。" }
+                }
+            }
+            .onChange(of: selectedAvatarPhoto) { _, item in
+                guard let item else { return }
+                Task {
+                    do {
+                        guard let data = try await item.loadTransferable(type: Data.self) else {
+                            throw APIError(message: "这张图片无法读取")
+                        }
+                        try appearance.setAvatar(data: data)
+                    } catch { self.error = "无法加载琢的头像，请再试一次。" }
+                }
+            }
+            .onChange(of: selectedUserAvatarPhoto) { _, item in
+                guard let item else { return }
+                Task {
+                    do {
+                        guard let data = try await item.loadTransferable(type: Data.self) else {
+                            throw APIError(message: "这张图片无法读取")
+                        }
+                        try appearance.setUserAvatar(data: data)
+                    } catch { self.error = "无法加载我的头像，请再试一次。" }
                 }
             }
         }

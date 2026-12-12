@@ -270,9 +270,11 @@ struct Backend {
         return try await request("POST", path: ["v1", "messages"], body: encoder.encode(payload))
     }
 
-    func sendAttachment(conversationID: String, messageID: String, data: Data,
+    func sendAttachment(conversationID: String, messageID: String, fileURL: URL,
                         filename: String, mimeType: String) async throws -> SendResult {
-        guard !data.isEmpty, data.count <= 25 * 1024 * 1024 else {
+        let values = try fileURL.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
+        guard values.isRegularFile == true, let size = values.fileSize,
+              size > 0, size <= 25 * 1024 * 1024 else {
             throw APIError(message: "文件不能为空，大小不能超过 25 MB")
         }
         let endpoint = ["v1", "attachments"].reduce(baseURL) { $0.appendingPathComponent($1) }
@@ -283,21 +285,18 @@ struct Backend {
         request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.timeoutInterval = 120
-        var body = Data()
-        func append(_ string: String) { body.append(Data(string.utf8)) }
-        for (name, value) in [("conversation_id", conversationID), ("client_message_id", messageID)] {
-            append("--\(boundary)\r\nContent-Disposition: form-data; name=\"\(name)\"\r\n\r\n\(value)\r\n")
-        }
         // Keep names as Unicode but strip header delimiters and path separators.
         let safeName = String(filename.unicodeScalars.map {
             CharacterSet.controlCharacters.contains($0) || $0 == "\"" || $0 == "\\" || $0 == "/" ? "_" : String($0)
         }.joined().prefix(180))
         let safeType = mimeType.contains("\r") || mimeType.contains("\n") ? "application/octet-stream" : mimeType
-        append("--\(boundary)\r\nContent-Disposition: form-data; name=\"file\"; filename=\"\(safeName)\"\r\nContent-Type: \(safeType)\r\n\r\n")
-        body.append(data)
-        append("\r\n--\(boundary)--\r\n")
-        request.httpBody = body
-        let (responseData, response) = try await Self.session.data(for: request)
+        let bodyURL = try await Self.makeAttachmentBody(
+            boundary: boundary, conversationID: conversationID, messageID: messageID,
+            fileURL: fileURL, filename: safeName, mimeType: safeType
+        )
+        defer { try? FileManager.default.removeItem(at: bodyURL) }
+        try Task.checkCancellation()
+        let (responseData, response) = try await Self.session.upload(for: request, fromFile: bodyURL)
         guard let http = response as? HTTPURLResponse else { throw APIError(message: "服务器没有返回有效响应") }
         guard (200..<300).contains(http.statusCode) else {
             if http.statusCode == 401 { throw APIError(message: "连接凭证不正确") }
@@ -307,6 +306,55 @@ struct Backend {
         }
         do { return try decoder.decode(SendResult.self, from: responseData) }
         catch { throw APIError(message: "服务器回复格式暂时无法识别", retryable: true) }
+    }
+
+    /// Builds multipart on disk so a large attachment is never read into the
+    /// main actor and copied again into an in-memory HTTP body.
+    private static func makeAttachmentBody(
+        boundary: String, conversationID: String, messageID: String,
+        fileURL: URL, filename: String, mimeType: String
+    ) async throws -> URL {
+        let header = [
+            "--\(boundary)",
+            "Content-Disposition: form-data; name=\"conversation_id\"",
+            "", conversationID,
+            "--\(boundary)",
+            "Content-Disposition: form-data; name=\"client_message_id\"",
+            "", messageID,
+            "--\(boundary)",
+            "Content-Disposition: form-data; name=\"file\"; filename=\"\(filename)\"",
+            "Content-Type: \(mimeType)",
+            "", ""
+        ].joined(separator: "\r\n")
+        let footer = "\r\n--\(boundary)--\r\n"
+        let bodyURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ZhuoChat-upload-\(UUID().uuidString).multipart")
+        let headerData = Data(header.utf8)
+        let footerData = Data(footer.utf8)
+        return try await Task.detached(priority: .utility) {
+            let fileManager = FileManager.default
+            guard fileManager.createFile(atPath: bodyURL.path, contents: nil) else {
+                throw APIError(message: "无法准备上传文件")
+            }
+            var finished = false
+            defer {
+                if !finished { try? fileManager.removeItem(at: bodyURL) }
+            }
+            let destination = try FileHandle(forWritingTo: bodyURL)
+            defer { try? destination.close() }
+            let source = try FileHandle(forReadingFrom: fileURL)
+            defer { try? source.close() }
+
+            try Task.checkCancellation()
+            try destination.write(contentsOf: headerData)
+            while let chunk = try source.read(upToCount: 64 * 1024), !chunk.isEmpty {
+                try Task.checkCancellation()
+                try destination.write(contentsOf: chunk)
+            }
+            try destination.write(contentsOf: footerData)
+            finished = true
+            return bodyURL
+        }.value
     }
 }
 

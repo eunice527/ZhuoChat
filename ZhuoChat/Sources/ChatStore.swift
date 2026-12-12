@@ -29,7 +29,10 @@ private struct CacheSnapshot: Codable {
     // Optional so caches from older app versions remain readable.
     var activities: [String: [ActivityEvent]]?
     var selectedID: String?
+    // `pending` is retained so an older build can still recover the first
+    // queued item. Newer builds keep the whole FIFO outbox here.
     var pending: PendingMessage?
+    var outbox: [PendingMessage]?
     var pendingConversation: PendingConversation?
 }
 
@@ -40,7 +43,9 @@ final class ChatStore: ObservableObject {
     @Published var selectedID: String?
     @Published var messages: [ChatMessage] = []
     @Published var activities: [ActivityEvent] = []
-    @Published var pending: PendingMessage?
+    @Published private(set) var outbox: [PendingMessage] = []
+    @Published private(set) var activeDeliveryID: String?
+    @Published private(set) var isDelivering = false
     @Published var busy = false
     @Published var connectionText = "未连接"
     @Published var errorText: String?
@@ -54,10 +59,14 @@ final class ChatStore: ObservableObject {
     // Ignore responses from requests started before connection settings changed.
     private var connectionVersion: UInt64 = 0
     private var statusPollOffset = 0
+    private var deliveryTask: Task<Void, Never>?
+    private var deliveryRunID: UUID?
 
     init() { loadCache() }
 
     var configured: Bool { backend() != nil }
+    var pending: PendingMessage? { outbox.first }
+    var queuedAfterCurrentCount: Int { max(outbox.count - 1, 0) }
 
     private var cacheURL: URL? {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
@@ -74,7 +83,7 @@ final class ChatStore: ObservableObject {
         messageCursors = saved.messageCursors ?? saved.messages.mapValues { $0.map(\.seq).max() ?? 0 }
         activityCache = saved.activities ?? [:]
         selectedID = saved.selectedID
-        pending = saved.pending
+        outbox = saved.outbox ?? saved.pending.map { [$0] } ?? []
         pendingConversation = saved.pendingConversation
         if let selectedID {
             messages = cache[selectedID] ?? []
@@ -90,7 +99,7 @@ final class ChatStore: ObservableObject {
         }
         let snapshot = CacheSnapshot(server: server, conversations: conversations,
                                      messages: cache, messageCursors: messageCursors, activities: activityCache,
-                                     selectedID: selectedID, pending: pending,
+                                     selectedID: selectedID, pending: outbox.first, outbox: outbox,
                                      pendingConversation: pendingConversation)
         do {
             try FileManager.default.createDirectory(at: url.deletingLastPathComponent(),
@@ -120,23 +129,27 @@ final class ChatStore: ObservableObject {
         guard !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw APIError(message: "请填写连接凭证")
         }
-        if server != trimmedServer && pending != nil {
-            throw APIError(message: "还有一条消息等待确认。请先重试，或停止这条消息的本机重试，再更换地址。")
+        if server != trimmedServer && !outbox.isEmpty {
+            throw APIError(message: "还有待发送内容。请先重试，或放弃本机队列中的内容，再更换地址。")
         }
         let trimmedToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
         let tokenChanged = Credentials.load() != trimmedToken
         try Credentials.save(trimmedToken)
         connectionVersion &+= 1
-        if tokenChanged, var item = pending {
+        if tokenChanged {
             // A corrected credential may resolve a previous authorization error.
-            item.automaticRetryBlocked = false
-            pending = item
+            outbox = outbox.map { item in
+                var updated = item
+                updated.automaticRetryBlocked = false
+                return updated
+            }
         }
         if tokenChanged { pendingConversation?.automaticRetryBlocked = false }
         if server != trimmedServer {
+            cancelOutboxDelivery()
             conversations = []; cache = [:]; activityCache = [:]; selectedID = nil
             messageCursors = [:]
-            messages = []; activities = []; pending = nil; pendingConversation = nil
+            messages = []; activities = []; outbox = []; pendingConversation = nil
             activitySyncWarning = nil
         }
         server = trimmedServer
@@ -294,18 +307,22 @@ final class ChatStore: ObservableObject {
     }
 
     func enqueue(_ text: String) -> Bool {
-        guard pending == nil, !busy, let conversationID = selectedID else { return false }
+        guard let conversationID = selectedID else { return false }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
         guard text.unicodeScalars.count <= 10_000 else {
             errorText = "消息太长，请分成几条发送。"
             return false
         }
-        pending = PendingMessage(conversationID: conversationID, messageID: UUID().uuidString.lowercased(), text: text)
+        let item = PendingMessage(conversationID: conversationID, messageID: UUID().uuidString.lowercased(), text: text)
         // Never send a new ID before it can survive an app restart. Keep
         // the user's draft in the composer if it could not be saved.
-        guard saveCache() else { pending = nil; return false }
-        Task { _ = await retryPending() }
+        outbox.append(item)
+        guard saveCache() else {
+            outbox.removeLast()
+            return false
+        }
+        startOutboxDelivery()
         return true
     }
 
@@ -327,8 +344,21 @@ final class ChatStore: ObservableObject {
         return directory.appendingPathComponent("outgoing", isDirectory: true).appendingPathComponent(file)
     }
 
-    func sendAttachment(data: Data, filename: String, mimeType: String) async {
-        guard pending == nil, !busy, let conversationID = selectedID else { return }
+    private static func writeOutgoingAttachment(_ data: Data, to url: URL) async throws {
+        try await Task.detached(priority: .utility) {
+            try FileManager.default.createDirectory(
+                at: url.deletingLastPathComponent(), withIntermediateDirectories: true
+            )
+            try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        }.value
+    }
+
+    func sendAttachment(to conversationID: String, data: Data, filename: String, mimeType: String) async {
+        guard conversationID == selectedID else {
+            errorText = "会话已更换，请重新选择附件。"
+            return
+        }
+        let version = connectionVersion
         guard !data.isEmpty, data.count <= 25 * 1024 * 1024 else {
             errorText = "文件不能为空，大小不能超过 25 MB。"
             return
@@ -340,91 +370,169 @@ final class ChatStore: ObservableObject {
         message.mimeType = mimeType
         guard let url = pendingFileURL(message) else { errorText = "无法保存待发送的文件"; return }
         do {
-            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
-            pending = message
+            try await Self.writeOutgoingAttachment(data, to: url)
+            guard !Task.isCancelled, version == connectionVersion, conversationID == selectedID else {
+                try? FileManager.default.removeItem(at: url)
+                if !Task.isCancelled { errorText = "连接或会话已更换，请重新选择附件。" }
+                return
+            }
+            outbox.append(message)
             guard saveCache() else {
-                pending = nil
+                outbox.removeLast()
                 try? FileManager.default.removeItem(at: url)
                 return
             }
-            _ = await retryPending()
+            startOutboxDelivery()
+        } catch is CancellationError {
+            try? FileManager.default.removeItem(at: url)
         } catch {
             errorText = "无法在手机上准备这个文件，请再试一次。"
         }
     }
 
-    func stopRetrying() {
-        guard let item = pending else { return }
-        pending = nil
+    func stopRetrying(messageID: String? = nil) {
+        guard let item = outbox.first,
+              messageID == nil || item.messageID == messageID else { return }
+        cancelOutboxDelivery()
+        outbox.removeFirst()
         errorText = nil
-        guard saveCache() else { pending = item; return }
+        guard saveCache() else {
+            outbox.insert(item, at: 0)
+            return
+        }
         if let url = pendingFileURL(item) { try? FileManager.default.removeItem(at: url) }
+        startOutboxDelivery()
     }
+
+    /// Stops the in-flight request but keeps the durable queue entry. The
+    /// server might have received it just before cancellation, so a retry
+    /// deliberately reuses the same client message ID.
+    func cancelActiveDelivery() {
+        guard let item = outbox.first, activeDeliveryID == item.messageID else { return }
+        cancelOutboxDelivery()
+        var paused = item
+        paused.automaticRetryBlocked = true
+        outbox[0] = paused
+        errorText = item.attachmentFile == nil
+            ? "已停止发送；是否送达无法确认。可重试或放弃这条消息。"
+            : "已停止照片上传；是否送达无法确认。可重试或放弃这张照片。"
+        guard saveCache() else { outbox[0] = item; return }
+    }
+
     func retryPending(automatic: Bool = false) async -> Bool {
-        guard let item = pending, let backend = backend(), !busy else { return false }
-        if automatic && item.automaticRetryBlocked == true { return false }
+        guard !outbox.isEmpty, backend() != nil else { return false }
+        if automatic && outbox[0].automaticRetryBlocked == true { return false }
+        if !automatic && outbox[0].automaticRetryBlocked == true {
+            outbox[0].automaticRetryBlocked = false
+        }
         // In particular, do not send when persisting the outgoing ID failed.
         guard saveCache() else { return false }
-        let version = connectionVersion
-        busy = true
-        defer { busy = false }
-        do {
-            var outgoingFile: URL?
-            let receipt: SendResult
-            if item.attachmentFile != nil {
-                guard let url = pendingFileURL(item), let filename = item.filename,
-                      let data = try? Data(contentsOf: url) else {
-                    throw APIError(message: "手机上找不到待发送的文件")
+        startOutboxDelivery()
+        return true
+    }
+
+    /// Starts exactly one serial worker. A photo must finish (or be explicitly
+    /// stopped and discarded) before later text is delivered, so the server
+    /// receives the conversation in the order the user composed it.
+    private func startOutboxDelivery() {
+        guard deliveryTask == nil, let first = outbox.first,
+              first.automaticRetryBlocked != true, backend() != nil else { return }
+        let runID = UUID()
+        deliveryRunID = runID
+        isDelivering = true
+        deliveryTask = Task { [weak self] in
+            guard let self else { return }
+            await self.deliverOutbox(runID: runID)
+        }
+    }
+
+    private func cancelOutboxDelivery() {
+        deliveryTask?.cancel()
+        deliveryTask = nil
+        deliveryRunID = nil
+        activeDeliveryID = nil
+        isDelivering = false
+    }
+
+    private func finishOutboxDelivery(runID: UUID) {
+        guard deliveryRunID == runID else { return }
+        deliveryTask = nil
+        deliveryRunID = nil
+        activeDeliveryID = nil
+        isDelivering = false
+    }
+
+    private func deliverOutbox(runID: UUID) async {
+        defer { finishOutboxDelivery(runID: runID) }
+        while !Task.isCancelled {
+            guard deliveryRunID == runID, let item = outbox.first,
+                  item.automaticRetryBlocked != true, let backend = backend() else { return }
+            let version = connectionVersion
+            activeDeliveryID = item.messageID
+            do {
+                var outgoingFile: URL?
+                let receipt: SendResult
+                if item.attachmentFile != nil {
+                    guard let url = pendingFileURL(item), let filename = item.filename else {
+                        throw APIError(message: "手机上找不到待发送的文件")
+                    }
+                    receipt = try await backend.sendAttachment(
+                        conversationID: item.conversationID, messageID: item.messageID,
+                        fileURL: url, filename: filename,
+                        mimeType: item.mimeType ?? "application/octet-stream"
+                    )
+                    outgoingFile = url
+                } else {
+                    receipt = try await backend.send(
+                        conversationID: item.conversationID, messageID: item.messageID, text: item.text
+                    )
                 }
-                receipt = try await backend.sendAttachment(conversationID: item.conversationID, messageID: item.messageID,
-                                                     data: data, filename: filename,
-                                                     mimeType: item.mimeType ?? "application/octet-stream")
-                outgoingFile = url
-            } else {
-                receipt = try await backend.send(conversationID: item.conversationID, messageID: item.messageID, text: item.text)
+                guard !Task.isCancelled, deliveryRunID == runID, version == connectionVersion,
+                      outbox.first?.messageID == item.messageID else { return }
+                guard receipt.message.conversationID == item.conversationID,
+                      receipt.message.messageID == item.messageID, receipt.message.role == "user" else {
+                    throw APIError(message: "电脑端回复的消息编号不匹配，请检查连接。")
+                }
+                var history = cache[item.conversationID] ?? []
+                if !history.contains(where: { $0.messageID == item.messageID }) {
+                    history.append(receipt.message)
+                    history.sort { $0.seq < $1.seq }
+                    cache[item.conversationID] = history
+                    if selectedID == item.conversationID { messages = history }
+                }
+                outbox.removeFirst()
+                // Persist the acknowledgement before deleting a local attachment.
+                // If this fails, keep both the ID and file for a safe retry.
+                guard saveCache() else {
+                    outbox.insert(item, at: 0)
+                    return
+                }
+                if let outgoingFile { try? FileManager.default.removeItem(at: outgoingFile) }
+                errorText = nil
+                connectionText = "已连接"
+                // Refresh independently: a slow poll must never hold the queue or keyboard.
+                Task { await refreshMessages() }
+            } catch is CancellationError {
+                return
+            } catch {
+                guard !Task.isCancelled, deliveryRunID == runID, version == connectionVersion,
+                      outbox.first?.messageID == item.messageID else { return }
+                var updated = item
+                if let error = error as? APIError {
+                    updated.automaticRetryBlocked = !error.retryable
+                    errorText = error.retryable ? "发送结果尚未确认，连接恢复后会重试。" : error.message
+                } else if error is URLError {
+                    updated.automaticRetryBlocked = false
+                    connectionText = "暂时无法连接"
+                    errorText = "发送结果尚未确认，连接恢复后会重试。"
+                } else {
+                    updated.automaticRetryBlocked = true
+                    errorText = "发送未完成，请检查消息或文件后重试。"
+                }
+                outbox[0] = updated
+                saveCache()
+                return
             }
-            guard version == connectionVersion, pending?.messageID == item.messageID, !Task.isCancelled else { return false }
-            guard receipt.message.conversationID == item.conversationID,
-                  receipt.message.messageID == item.messageID, receipt.message.role == "user" else {
-                throw APIError(message: "电脑端回复的消息编号不匹配，请检查连接。")
-            }
-            var history = cache[item.conversationID] ?? []
-            if !history.contains(where: { $0.messageID == item.messageID }) {
-                history.append(receipt.message)
-                history.sort { $0.seq < $1.seq }
-                cache[item.conversationID] = history
-                if selectedID == item.conversationID { messages = history }
-            }
-            pending = nil
-            // Persist the acknowledgement before deleting a local attachment.
-            // If this fails, keep both the ID and file for a safe retry.
-            guard saveCache() else {
-                pending = item
-                return false
-            }
-            if let outgoingFile { try? FileManager.default.removeItem(at: outgoingFile) }
-            errorText = nil
-            // A slow history refresh must not hold the keyboard after the ACK.
-            Task { await refreshMessages() }
-            return true
-        } catch {
-            guard version == connectionVersion, pending?.messageID == item.messageID, !Task.isCancelled else { return false }
-            var updated = item
-            if let error = error as? APIError {
-                updated.automaticRetryBlocked = !error.retryable
-                errorText = error.retryable ? "发送结果尚未确认，连接恢复后会重试。" : error.message
-            } else if error is URLError {
-                updated.automaticRetryBlocked = false
-                connectionText = "暂时无法连接"
-                errorText = "发送结果尚未确认，连接恢复后会重试。"
-            } else {
-                updated.automaticRetryBlocked = true
-                errorText = "发送未完成，请检查消息或文件后重试。"
-            }
-            pending = updated
-            saveCache()
-            return false
         }
     }
 }
