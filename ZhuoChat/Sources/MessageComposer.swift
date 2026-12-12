@@ -1,12 +1,22 @@
 import SwiftUI
 import UIKit
 
+/// Limit explicit dismissal to this chat's UITextView, even when SwiftUI
+/// hasn't picked up the UIKit first responder yet.
+final class ComposerKeyboard {
+    fileprivate weak var textView: UITextView?
+
+    @MainActor func dismiss() {
+        guard let textView, textView.isFirstResponder else { return }
+        textView.resignFirstResponder()
+    }
+}
+
 /// A multiline composer whose keyboard Return key sends the message.
 /// Long-press the text view to insert a newline from its system edit menu.
 struct MessageComposer: View {
     @Binding var text: String
-    var isEnabled: Bool
-    @Binding var isFocused: Bool
+    let keyboard: ComposerKeyboard
     var onSend: () -> Void
 
     var body: some View {
@@ -18,24 +28,17 @@ struct MessageComposer: View {
                     .padding(.top, 8)
                     .allowsHitTesting(false)
             }
-            SendingTextView(
-                text: $text,
-                isEnabled: isEnabled,
-                isFocused: $isFocused,
-                onSend: onSend
-            )
+            SendingTextView(text: $text, keyboard: keyboard, onSend: onSend)
         }
         .background(Color(uiColor: .secondarySystemBackground))
         .clipShape(RoundedRectangle(cornerRadius: 8))
         .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color(uiColor: .separator), lineWidth: 0.5))
-        .opacity(isEnabled ? 1 : 0.6)
     }
 }
 
 private struct SendingTextView: UIViewRepresentable {
     @Binding var text: String
-    var isEnabled: Bool
-    @Binding var isFocused: Bool
+    let keyboard: ComposerKeyboard
     var onSend: () -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
@@ -43,12 +46,13 @@ private struct SendingTextView: UIViewRepresentable {
     func makeUIView(context: Context) -> UITextView {
         let view = ComposerTextView()
         view.delegate = context.coordinator
-        context.coordinator.textView = view
+        keyboard.textView = view
         view.backgroundColor = .clear
         view.font = .preferredFont(forTextStyle: .body)
         view.adjustsFontForContentSizeCategory = true
         view.textContainerInset = UIEdgeInsets(top: 8, left: 5, bottom: 8, right: 5)
         view.isScrollEnabled = true
+        view.keyboardDismissMode = .none
         view.returnKeyType = .send
         view.enablesReturnKeyAutomatically = false
         view.accessibilityLabel = "给琢发消息"
@@ -58,18 +62,11 @@ private struct SendingTextView: UIViewRepresentable {
 
     func updateUIView(_ view: UITextView, context: Context) {
         context.coordinator.parent = self
+        // Typing and background refreshes both run this method. Neither
+        // should change editability or move the first responder.
         // Replacing text during marked-text composition breaks Chinese input.
         if view.markedTextRange == nil && view.text != text { view.text = text }
-        view.isEditable = isEnabled
         view.accessibilityValue = text
-
-        if !isEnabled {
-            if view.isFirstResponder { view.resignFirstResponder() }
-        } else if isFocused && !view.isFirstResponder {
-            view.becomeFirstResponder()
-        } else if !isFocused && view.isFirstResponder {
-            view.resignFirstResponder()
-        }
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, uiView: UITextView, context: Context) -> CGSize? {
@@ -80,7 +77,6 @@ private struct SendingTextView: UIViewRepresentable {
 
     final class Coordinator: NSObject, UITextViewDelegate {
         var parent: SendingTextView
-        weak var textView: UITextView?
         private var insertingNewline = false
 
         init(parent: SendingTextView) { self.parent = parent }
@@ -90,17 +86,8 @@ private struct SendingTextView: UIViewRepresentable {
             textView.invalidateIntrinsicContentSize()
         }
 
-        func textViewDidBeginEditing(_ textView: UITextView) {
-            parent.isFocused = true
-        }
-
-        func textViewDidEndEditing(_ textView: UITextView) {
-            parent.isFocused = false
-        }
-
         func textView(_ textView: UITextView, editMenuForTextIn range: NSRange,
                       suggestedActions: [UIMenuElement]) -> UIMenu? {
-            guard parent.isEnabled else { return UIMenu(children: suggestedActions) }
             let insertNewline = UIAction(title: "换行", image: UIImage(systemName: "return")) { [weak self] _ in
                 self?.insertNewline()
             }
@@ -112,7 +99,6 @@ private struct SendingTextView: UIViewRepresentable {
             // Do not interpret the return used to complete an IME candidate as send.
             let isPasting = (textView as? ComposerTextView)?.isPastingText ?? false
             if replacement == "\n" && !insertingNewline && !isPasting && textView.markedTextRange == nil {
-                guard parent.isEnabled else { return false }
                 parent.onSend()
                 return false
             }
@@ -120,7 +106,7 @@ private struct SendingTextView: UIViewRepresentable {
         }
 
         private func insertNewline() {
-            guard parent.isEnabled, let textView else { return }
+            guard let textView = parent.keyboard.textView else { return }
             insertingNewline = true
             textView.insertText("\n")
             insertingNewline = false

@@ -82,6 +82,12 @@ struct ActivityEvent: Codable, Identifiable, Hashable {
         case toolResultPreview = "tool_result_preview"
     }
 }
+struct ReplySnapshot: Decodable {
+    let cursor: String
+    let preview: ChatMessage?
+    let final: ChatMessage?
+}
+
 struct ActivityList: Decodable {
     let events: [ActivityEvent]
     let nextCursor: Int
@@ -218,6 +224,13 @@ struct Backend {
         do { return try decoder.decode(T.self, from: data) }
         // The server may already have accepted the request. Retrying uses the same ID.
         catch { throw APIError(message: "服务器回复格式暂时无法识别", retryable: true) }
+    }
+
+    func replySnapshot(conversationID: String, after: String) async throws -> ReplySnapshot {
+        try await request("GET", path: ["v1", "stream"], query: [
+            URLQueryItem(name: "conversation_id", value: conversationID),
+            URLQueryItem(name: "after", value: after)
+        ])
     }
 
     func conversations() async throws -> [Conversation] {

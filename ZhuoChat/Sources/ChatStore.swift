@@ -42,6 +42,8 @@ final class ChatStore: ObservableObject {
     @Published var conversations: [Conversation] = []
     @Published var selectedID: String?
     @Published var messages: [ChatMessage] = []
+    @Published private(set) var streamingReply: ChatMessage?
+    private var streamRunID: UUID?
     @Published var activities: [ActivityEvent] = []
     @Published private(set) var outbox: [PendingMessage] = []
     @Published private(set) var activeDeliveryID: String?
@@ -136,6 +138,7 @@ final class ChatStore: ObservableObject {
         let tokenChanged = Credentials.load() != trimmedToken
         try Credentials.save(trimmedToken)
         connectionVersion &+= 1
+        streamingReply = nil
         if tokenChanged {
             // A corrected credential may resolve a previous authorization error.
             outbox = outbox.map { item in
@@ -188,6 +191,7 @@ final class ChatStore: ObservableObject {
     }
 
     private func display(_ conversation: Conversation) {
+        if selectedID != conversation.conversationID { streamingReply = nil }
         selectedID = conversation.conversationID
         activitySyncWarning = nil
         messages = cache[conversation.conversationID] ?? []
@@ -241,6 +245,67 @@ final class ChatStore: ObservableObject {
         if pendingConversation != nil { await createConversation(automatic: true) }
     }
 
+    // Replaceable previews live only in the active foreground chat. A long
+    // poll wakes on paragraph boundaries, independently of history sync.
+    func watchReplyStream(conversationID: String) async {
+        let runID = UUID()
+        streamRunID = runID
+        defer {
+            if streamRunID == runID {
+                streamRunID = nil
+                streamingReply = nil
+            }
+        }
+        var cursor = ""
+        var version = connectionVersion
+        var backoff: UInt64 = 1
+        while !Task.isCancelled && selectedID == conversationID && streamRunID == runID {
+            if version != connectionVersion {
+                version = connectionVersion
+                cursor = ""
+            }
+            guard let api = backend() else { return }
+            do {
+                let snapshot = try await api.replySnapshot(conversationID: conversationID, after: cursor)
+                guard !Task.isCancelled, selectedID == conversationID, streamRunID == runID else { return }
+                guard version == connectionVersion else { continue }
+                backoff = 1
+                guard snapshot.cursor != cursor else { continue }
+                cursor = snapshot.cursor
+                if let final = snapshot.final, final.conversationID == conversationID,
+                   final.role == "assistant", final.seq > 0, final.status == "saved" {
+                    // Do not advance the history cursor. There may be earlier
+                    // messages in flight, including a second user submission.
+                    var history = cache[conversationID] ?? []
+                    if !history.contains(where: { $0.messageID == final.messageID }) {
+                        history.append(final)
+                        history.sort { $0.seq < $1.seq }
+                        cache[conversationID] = history
+                        messages = history
+                        saveCache()
+                    }
+                    streamingReply = nil
+                    await refreshMessages()
+                } else if let frame = snapshot.preview, frame.conversationID == conversationID,
+                          frame.role == "assistant", frame.status == "streaming", frame.seq == 0,
+                          !messages.contains(where: { $0.messageID == frame.messageID }) {
+                    if streamingReply != frame { streamingReply = frame }
+                } else if streamingReply != nil {
+                    streamingReply = nil
+                    await refreshMessages()
+                }
+            } catch {
+                guard !Task.isCancelled, selectedID == conversationID, streamRunID == runID else { return }
+                // Offline or a previous server: normal message sync remains live.
+                if streamingReply != nil { streamingReply = nil }
+                cursor = ""
+                do { try await Task.sleep(nanoseconds: backoff * 1_000_000_000) }
+                catch { return }
+                backoff = min(30, backoff * 2)
+            }
+        }
+    }
+
     func refreshMessages() async {
         guard !syncing, let conversationID = selectedID, let backend = backend() else { return }
         let version = connectionVersion
@@ -276,7 +341,10 @@ final class ChatStore: ObservableObject {
             all.sort { $0.seq < $1.seq }
             cache[conversationID] = all
             messageCursors[conversationID] = max(cursor, result.nextCursor)
-            if selectedID == conversationID { messages = all }
+            if selectedID == conversationID {
+                messages = all
+                if let frame = streamingReply, existing.contains(frame.messageID) { streamingReply = nil }
+            }
             // Activity has its own cursor; an unavailable event endpoint must
             // not mark ordinary chat disconnected.
             let eventCursor = (activityCache[conversationID] ?? []).map(\.seq).max() ?? 0

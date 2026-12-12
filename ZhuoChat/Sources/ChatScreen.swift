@@ -15,6 +15,7 @@ struct ChatScreen: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var draft = ""
     @FocusState private var focusedField: FocusedField?
+    @State private var composerKeyboard = ComposerKeyboard()
     @State private var showSettings = false
     @State private var showConversations = false
     @State private var pendingDiscardID: String?
@@ -29,6 +30,7 @@ struct ChatScreen: View {
     @State private var attachmentConversationID: String?
     @State private var stickerConversationID: String?
     @State private var selectedProcess: ProcessSelection?
+    @State private var expandedProcesses: Set<String> = []
 
     var body: some View {
         NavigationStack {
@@ -110,6 +112,7 @@ struct ChatScreen: View {
             }
             .onChange(of: store.selectedID) { _, _ in
                 selectedProcess = nil
+                expandedProcesses.removeAll()
                 stickerConversationID = nil
                 showStickerPicker = false
                 showAttachments = false
@@ -157,6 +160,10 @@ struct ChatScreen: View {
                     }
                 }
             }
+            .task(id: [store.selectedID ?? "", scenePhase == .active ? "active" : "inactive"]) {
+                guard scenePhase == .active, let id = store.selectedID else { return }
+                await store.watchReplyStream(conversationID: id)
+            }
             // iOS can suspend an app in the background. Restart the poll as
             // soon as the scene returns to the foreground and catch up by ID.
             .task(id: scenePhase) {
@@ -178,70 +185,11 @@ struct ChatScreen: View {
     }
 
     private var messageList: some View {
-        ScrollViewReader { proxy in
+        let items = timelineItems
+        return ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 12) {
-                    ForEach(timelineItems) { item in
-                        switch item {
-                        case .message(let message):
-                            if message.role == "system" {
-                                Text("系统提示：\(message.text)")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                    .multilineTextAlignment(.center)
-                                    .textSelection(.enabled)
-                                    .frame(maxWidth: .infinity, alignment: .center)
-                                    .id(message.messageID)
-                            } else {
-                            HStack(alignment: .bottom, spacing: 8) {
-                                if message.role != "user" { messageAvatar(for: message) }
-                                VStack(alignment: message.role == "user" ? .trailing : .leading, spacing: 3) {
-                                    HStack(alignment: .firstTextBaseline, spacing: 8) {
-                                        Text(message.role == "user" ? "我" : "琢")
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
-                                        if message.role == "assistant",
-                                           let process = processForMessage(message) {
-                                            processButton(process)
-                                        }
-                                    }
-                                    messageContent(message)
-                                        .padding(.horizontal, 12)
-                                        .padding(.vertical, 9)
-                                        .background {
-                                            RoundedRectangle(cornerRadius: CGFloat(appearance.bubbleRadius))
-                                                .fill(AppearanceColor.color(
-                                                    message.role == "user" ? appearance.userBubbleHex : appearance.zhuoBubbleHex,
-                                                    fallback: .secondarySystemBackground
-                                                ).opacity(appearance.bubbleOpacity))
-                                        }
-                                        .frame(maxWidth: 320, alignment: message.role == "user" ? .trailing : .leading)
-                                    HStack(spacing: 5) {
-                                        if message.role == "user", let status = statusLabel(message.status) {
-                                            Text(status)
-                                        }
-                                        if let timestamp = messageTime(message.createdAt) {
-                                            Text(timestamp)
-                                        }
-                                    }
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                                }
-                                if message.role == "user" { messageAvatar(for: message) }
-                            }
-                            .frame(maxWidth: .infinity, alignment: message.role == "user" ? .trailing : .leading)
-                            .id(message.messageID)
-                            }
-                        case .activity(let event):
-                            HStack(spacing: 8) {
-                                Text("琢").foregroundStyle(.secondary)
-                                processButton(processForEvent(event), labelOverride: event.type == "capture_gap" ? event.title : nil)
-                            }
-                            .font(.caption)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .id(item.id)
-                        }
-                    }
+                    ForEach(items) { item in timelineRow(item) }
                     if let pending = store.pending, pending.conversationID == store.selectedID {
                         VStack(alignment: .leading, spacing: 5) {
                             Text(pending.text)
@@ -274,7 +222,7 @@ struct ChatScreen: View {
             }
             .scrollDismissesKeyboard(.immediately)
             .contentShape(Rectangle())
-            .onTapGesture { focusedField = nil }
+            .onTapGesture { dismissComposerKeyboard() }
             .background {
                 GeometryReader { geometry in
                     ZStack {
@@ -289,6 +237,7 @@ struct ChatScreen: View {
                     }
                     .frame(width: geometry.size.width, height: geometry.size.height)
                 }
+                .allowsHitTesting(false)
             }
             .task(id: store.selectedID) {
                 guard store.selectedID != nil else { return }
@@ -296,7 +245,7 @@ struct ChatScreen: View {
                 guard !Task.isCancelled else { return }
                 proxy.scrollTo(Self.messageListBottomID, anchor: .bottom)
             }
-            .onChange(of: timelineItems.last?.id) { _, _ in
+            .onChange(of: items.last?.scrollKey) { _, _ in
                 Task { @MainActor in
                     await Task.yield()
                     withAnimation {
@@ -334,19 +283,6 @@ struct ChatScreen: View {
             .accessibilityLabel(label)
     }
 
-    private func replyForActivity(_ event: ActivityEvent) -> ChatMessage? {
-        guard let sourceID = event.messageID else { return nil }
-        return store.messages.filter { $0.role == "assistant" && $0.replyToMessageID == sourceID }
-            .min { $0.seq < $1.seq }
-    }
-
-    private func processForMessage(_ message: ChatMessage) -> ProcessSelection? {
-        guard let sourceID = message.replyToMessageID,
-              let first = store.activities.first(where: { $0.messageID == sourceID }),
-              replyForActivity(first)?.messageID == message.messageID else { return nil }
-        return ProcessSelection(messageID: sourceID, turnID: nil, eventID: nil, sessionID: nil)
-    }
-
     private func processForEvent(_ event: ActivityEvent) -> ProcessSelection {
         if let messageID = event.messageID {
             return ProcessSelection(messageID: messageID, turnID: nil, eventID: nil, sessionID: nil)
@@ -361,29 +297,157 @@ struct ChatScreen: View {
     }
 
     private var timelineItems: [TimelineItem] {
-        // Keep a single entry per confidently identified processing group. Never
-        // attach an unassociated event to an adjacent reply based only on time.
-        let unlinked = store.activities.filter { replyForActivity($0) == nil }.sorted { $0.seq < $1.seq }
-        var seen = Set<String>()
-        let anchors = unlinked.filter { seen.insert(processForEvent($0).id).inserted }
-        return (store.messages.map(TimelineItem.message) + anchors.map(TimelineItem.activity)).sorted {
+        var messages = store.messages
+        if let preview = store.streamingReply, preview.conversationID == store.selectedID,
+           !messages.contains(where: { $0.messageID == preview.messageID }) {
+            messages.append(preview)
+        }
+        // Build the index once per refresh. Multiple outputs for an input
+        // (e.g. speech and text) share one card on the first anchored reply.
+        var replies: [String: [ChatMessage]] = [:]
+        for message in messages where message.role == "assistant" {
+            if let anchor = message.replyToMessageID {
+                replies[anchor, default: []].append(message)
+            }
+        }
+        let grouped = Dictionary(grouping: store.activities) { processForEvent($0).id }
+        var items: [TimelineItem] = []
+        for message in messages {
+            var turn: TimelineProcess?
+            if message.role == "assistant" {
+                if let anchor = message.replyToMessageID {
+                    if let group = replies[anchor], group.first?.messageID == message.messageID {
+                        let key = "message:" + anchor
+                        turn = TimelineProcess(id: key, events: grouped[key] ?? [], replies: group)
+                    }
+                } else {
+                    turn = TimelineProcess(id: "reply:" + message.messageID, events: [], replies: [message])
+                }
+            }
+            items.append(.message(message, turn))
+        }
+        for (key, group) in grouped {
+            guard let first = group.first else { continue }
+            if let anchor = first.messageID, replies[anchor] != nil { continue }
+            // Keep orphans independent. Timestamps never prove a link.
+            items.append(.activity(first, TimelineProcess(id: key, events: group, replies: [])))
+        }
+        return items.sorted {
             if $0.createdAt == $1.createdAt { return $0.id < $1.id }
             return $0.createdAt < $1.createdAt
         }
     }
 
-    private func processButton(_ process: ProcessSelection, labelOverride: String? = nil) -> some View {
-        let events = store.activities.filter { process.matches($0) }
-        return Button { selectedProcess = process } label: {
-            HStack(spacing: 3) {
-                Text(labelOverride ?? (process.messageID == nil ? "未归类过程" : processLabel(events)))
-                Image(systemName: "chevron.up").font(.system(size: 9, weight: .semibold))
+    @ViewBuilder
+    private func timelineRow(_ item: TimelineItem) -> some View {
+        switch item {
+        case .message(let message, let turn):
+            if message.role == "system" {
+                Text("系统提示：\(message.text)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .center)
+            } else {
+                messageRow(message, turn: turn)
+            }
+        case .activity(let event, let turn):
+            HStack(alignment: .top, spacing: 8) {
+                Text("琢").font(.caption).foregroundStyle(.secondary)
+                if event.messageID != nil {
+                    processCard(turn, thinking: turn.isProcessing)
+                } else {
+                    Button { selectedProcess = processForEvent(event) } label: {
+                        Label(event.type == "capture_gap" ? event.title : "未归类过程", systemImage: "chevron.up")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private func messageRow(_ message: ChatMessage, turn: TimelineProcess?) -> some View {
+        let mine = message.role == "user"
+        let streaming = message.status == "streaming"
+        let reply = message.isAssistantText ? AssistantReply(message.text, isStreaming: streaming) : nil
+        // The first text frame signals typing. Its incomplete first paragraph
+        // stays hidden until the gateway sends a boundary or commits it.
+        let waiting = streaming && message.text.isEmpty
+        return HStack(alignment: .top, spacing: 8) {
+            if !mine { messageAvatar(for: message) }
+            VStack(alignment: mine ? .trailing : .leading, spacing: 4) {
+                Text(mine ? "我" : "琢")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                if let turn {
+                    processCard(turn, thinking: waiting)
+                }
+                if let reply {
+                    VStack(alignment: .leading, spacing: 7) {
+                        ForEach(reply.paragraphs.indices, id: \.self) { index in
+                            bubble(mine: false) {
+                                Text(verbatim: reply.paragraphs[index])
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .textSelection(.enabled)
+                            }
+                        }
+                    }
+                } else {
+                    bubble(mine: mine) { messageContent(message) }
+                }
+                if streaming {
+                    if !waiting || turn == nil {
+                        Text("正在输入…")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                } else {
+                    HStack(spacing: 5) {
+                        if mine, let status = statusLabel(message.status) {
+                            Text(status)
+                        }
+                        if let timestamp = messageTime(message.createdAt) {
+                            Text(timestamp)
+                        }
+                    }
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                }
+            }
+            if mine { messageAvatar(for: message) }
+        }
+        .frame(maxWidth: .infinity, alignment: mine ? .trailing : .leading)
+    }
+
+    private func bubble<Content: View>(mine: Bool, @ViewBuilder content: () -> Content) -> some View {
+        content()
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+            .background {
+                RoundedRectangle(cornerRadius: CGFloat(appearance.bubbleRadius))
+                    .fill(AppearanceColor.color(
+                        mine ? appearance.userBubbleHex : appearance.zhuoBubbleHex,
+                        fallback: .secondarySystemBackground
+                    ).opacity(appearance.bubbleOpacity))
+            }
+            .frame(maxWidth: 320, alignment: mine ? .trailing : .leading)
+    }
+
+    @ViewBuilder
+    private func processCard(_ turn: TimelineProcess, thinking: Bool) -> some View {
+        let thoughts = turn.legacyThoughts
+        if !turn.events.isEmpty || !thoughts.isEmpty || turn.isLive || thinking {
+            InlineProcessCard(events: turn.events, legacyThoughts: thoughts, thinking: thinking,
+                              expanded: expandedProcesses.contains(turn.id)) {
+                if !expandedProcesses.insert(turn.id).inserted { expandedProcesses.remove(turn.id) }
+            } showDetails: {
+                if let event = turn.events.first { selectedProcess = processForEvent(event) }
             }
         }
-        .font(.caption)
-        .foregroundStyle(.secondary)
-        .buttonStyle(.plain)
-        .accessibilityHint("打开思考与行动")
     }
 
     @ViewBuilder
@@ -461,6 +525,11 @@ struct ChatScreen: View {
         return formatter.string(from: date)
     }
 
+    private func dismissComposerKeyboard() {
+        focusedField = nil
+        composerKeyboard.dismiss()
+    }
+
     private var composer: some View {
         VStack(alignment: .leading, spacing: 6) {
             if let pending = store.pending {
@@ -476,7 +545,7 @@ struct ChatScreen: View {
             HStack(alignment: .bottom) {
                 Button {
                     stickerConversationID = store.selectedID
-                    focusedField = nil
+                    dismissComposerKeyboard()
                     showStickerPicker = true
                 } label: { Image(systemName: "face.smiling") }
                     .accessibilityLabel("表情包")
@@ -487,17 +556,8 @@ struct ChatScreen: View {
                 } label: { Image(systemName: "plus.circle") }
                     .accessibilityLabel(showAttachments ? "关闭附件" : "添加附件")
                     .disabled(store.busy)
-                MessageComposer(
-                    text: $draft,
-                    isEnabled: !store.busy,
-                    isFocused: Binding(
-                        get: { focusedField == .composer },
-                        set: { isFocused in
-                            focusedField = isFocused ? .composer : nil
-                        }
-                    ),
-                    onSend: sendDraft
-                )
+                MessageComposer(text: $draft, keyboard: composerKeyboard, onSend: sendDraft)
+                    .focused($focusedField, equals: .composer)
             }
             if showAttachments {
                 HStack(spacing: 24) {
@@ -529,6 +589,8 @@ struct ChatScreen: View {
     }
 
     private func sendDraft() {
+        // A conversation switch can pause sending without interrupting typing.
+        guard !store.busy else { return }
         // The durable outgoing row owns the text, even if its ACK is lost.
         if store.enqueue(draft) { draft = "" }
     }
@@ -604,21 +666,58 @@ struct ChatScreen: View {
     }
 }
 
+private extension ChatMessage {
+    var isAssistantText: Bool { role == "assistant" && (kind == nil || kind == "text") }
+}
+
+private struct TimelineProcess {
+    let id: String
+    let events: [ActivityEvent]
+    let replies: [ChatMessage]
+
+    var isLive: Bool { replies.contains { $0.status == "streaming" } }
+    var isProcessing: Bool { events.last(where: { $0.type == "processing" })?.status == "started" }
+
+    var legacyThoughts: [String] {
+        // During a rolling upgrade the prefix can also arrive as a dedicated
+        // display event. Keep one copy in the card, without changing history.
+        var seen = Set(events.compactMap { event -> String? in
+            guard event.type == "reasoning", let detail = event.detail else { return nil }
+            return AssistantReply.visibleThought(detail)
+        })
+        return replies.compactMap { message in
+            guard message.isAssistantText, let text = AssistantReply.legacyThought(in: message.text),
+                  seen.insert(text).inserted else { return nil }
+            return text
+        }
+    }
+}
+
 private enum TimelineItem: Identifiable {
-    case message(ChatMessage)
-    case activity(ActivityEvent)
+    case message(ChatMessage, TimelineProcess?)
+    case activity(ActivityEvent, TimelineProcess)
 
     var id: String {
         switch self {
-        case .message(let message): return "message:" + message.messageID
-        case .activity(let event): return "activity:" + event.eventID
+        case .message(let message, _): return "message:" + message.messageID
+        case .activity(let event, _): return "activity:" + event.eventID
         }
     }
     var createdAt: String {
         switch self {
-        case .message(let message): return message.createdAt
-        case .activity(let event): return event.createdAt
+        case .message(let message, _): return message.createdAt
+        case .activity(let event, _): return event.createdAt
         }
+    }
+
+    // Identity stays stable when a paragraph arrives. Only the bottom
+    // anchor should move, and only for a newly visible paragraph or final.
+    var scrollKey: String {
+        if case .message(let message, _) = self, message.status == "streaming" {
+            if message.text.isEmpty { return id + ":thinking" }
+            return id + ":stream:" + String(AssistantReply.completedParagraphs(in: message.text).count)
+        }
+        return id
     }
 }
 
@@ -654,11 +753,80 @@ private func processDate(_ value: String) -> Date? {
 
 private func processLabel(_ events: [ActivityEvent]) -> String {
     let ordered = events.filter { $0.type == "processing" }.sorted { $0.seq < $1.seq }
-    guard let start = ordered.first(where: { $0.status == "started" }) else { return "查看过程" }
-    guard let end = ordered.last(where: { $0.status != "started" }) else { return "正在处理" }
-    guard let startDate = processDate(start.createdAt), let endDate = processDate(end.createdAt),
-          endDate >= startDate else { return "查看过程" }
+    if let end = ordered.last, end.status == "failed" || end.status == "interrupted" { return end.title }
+    guard let start = ordered.first(where: { $0.status == "started" }),
+          let end = ordered.last(where: { $0.status == "completed" }),
+          let startDate = processDate(start.createdAt), let endDate = processDate(end.createdAt),
+          endDate >= startDate else { return "已思考" }
     return "已思考 \(Int(endDate.timeIntervalSince(startDate).rounded())) 秒"
+}
+
+private struct InlineProcessCard: View {
+    let events: [ActivityEvent]
+    let legacyThoughts: [String]
+    let thinking: Bool
+    let expanded: Bool
+    let toggle: () -> Void
+    let showDetails: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Button(action: toggle) {
+                HStack(spacing: 5) {
+                    Image(systemName: "sparkles")
+                    Text(thinking ? "思考中…" : processLabel(events))
+                    Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                        .font(.caption2.weight(.medium))
+                }
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+                .frame(minHeight: 32)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityValue(expanded ? "已展开" : "已收起")
+            .accessibilityHint("思考与行动")
+            if expanded {
+                let visible = events.filter { $0.type != "processing" }
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(visible) { event in
+                        if event.type == "reasoning" || event.type == "reasoning_delta" {
+                            if let detail = event.detail, !detail.isEmpty {
+                                Text(verbatim: AssistantReply.visibleThought(detail))
+                                    .textSelection(.enabled)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            if event.completeness == "partial", !(event.detail ?? "").hasSuffix(" more lines)_") {
+                                Text("仅收到部分思考内容").font(.caption).foregroundStyle(.secondary)
+                            }
+                        } else {
+                            Label(event.title, systemImage: event.type.hasPrefix("tool_") ? "wrench" : "circle.dotted")
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    ForEach(legacyThoughts.indices, id: \.self) { index in
+                        Text(verbatim: legacyThoughts[index])
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    if visible.isEmpty && legacyThoughts.isEmpty {
+                        Text(thinking ? "等待思考或工具记录…" : "暂无可展示的过程内容。")
+                            .foregroundStyle(.secondary)
+                    }
+                    if !visible.isEmpty {
+                        Button(action: showDetails) { Text("查看过程详情").underline() }
+                            .buttonStyle(.plain)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .font(.footnote)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .background(Color(uiColor: .secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12))
+            }
+        }
+        .frame(maxWidth: 320, alignment: .leading)
+    }
 }
 
 // UI-only grouping keeps the original events and their metadata intact.
@@ -683,6 +851,12 @@ private struct ProcessSheet: View {
     // has the same tool ID: retries and provider behaviour can be ambiguous.
     private var visibleEvents: [ActivityEvent] {
         events.filter { $0.type != "processing" }
+    }
+
+    private var legacyThoughts: [String] {
+        guard let anchor = selection.messageID else { return [] }
+        let messages = store.messages.filter { $0.replyToMessageID == anchor }
+        return TimelineProcess(id: selection.id, events: events, replies: messages).legacyThoughts
     }
 
     // A child indentation is derived only from explicit, unambiguous
@@ -756,6 +930,7 @@ private struct ProcessSheet: View {
         case "hermes.api_hook": return "来源：模型调用事件"
         case "hermes.subagent_hook": return "来源：子任务事件"
         case "zhuo_app.queue": return "来源：App 通道"
+        case "zhuo_app.display": return "来源：琢的回复"
         default: return nil
         }
     }
@@ -811,11 +986,17 @@ private struct ProcessSheet: View {
                         Text(processing.title).font(.caption).foregroundStyle(.secondary)
                         Text("用时包含工具处理和网络等待").font(.caption).foregroundStyle(.secondary)
                     }
-                    if !events.contains(where: {
+                    let legacy = legacyThoughts
+                    if legacy.isEmpty && !events.contains(where: {
                         ($0.type == "reasoning_delta" || $0.type == "reasoning") && !($0.detail ?? "").isEmpty
                     }) {
                         Text("暂未收到可展示的思考内容；可能尚未接入，或上游没有提供。")
                             .font(.subheadline).foregroundStyle(.secondary)
+                    }
+                    ForEach(legacy.indices, id: \.self) { index in
+                        Text(verbatim: legacy[index]).font(.footnote)
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                     if !visibleEvents.isEmpty {
                         Text("思考与操作")
