@@ -10,13 +10,23 @@ struct ChatScreen: View {
         case composer
     }
 
+    private struct HistoryPosition: Equatable {
+        let top: CGFloat
+        let distanceToBottom: CGFloat
+    }
+
     @EnvironmentObject private var store: ChatStore
     @EnvironmentObject private var appearance: ChatAppearance
+    @EnvironmentObject private var pushNotifications: PushNotificationCoordinator
     @Environment(\.scenePhase) private var scenePhase
     @State private var draft = ""
+    @State private var draftsByConversation: [String: String] = [:]
+    @State private var notificationScrollID = 0
     @FocusState private var focusedField: FocusedField?
     @State private var composerKeyboard = ComposerKeyboard()
+    @State private var followsLatest = true
     @State private var showSettings = false
+    @State private var showReflections = false
     @State private var showConversations = false
     @State private var pendingDiscardID: String?
     @StateObject private var audio = AudioPlayback()
@@ -90,7 +100,7 @@ struct ChatScreen: View {
                     Button("会话") { showConversations = true }
                 }
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button("设置") { showSettings = true }
+                    chatMenu
                 }
             }
             .confirmationDialog("放弃这条待发送内容？", isPresented: Binding(
@@ -110,15 +120,30 @@ struct ChatScreen: View {
                     .presentationDetents([.medium, .large])
                     .presentationDragIndicator(.visible)
             }
-            .onChange(of: store.selectedID) { _, _ in
+            .onChange(of: store.selectedID) { previous, next in
+                // A notification may switch chats while a draft is in progress.
+                if let previous { draftsByConversation[previous] = draft.isEmpty ? nil : draft }
+                if next == nil { draftsByConversation.removeAll() }
+                draft = next.flatMap { draftsByConversation.removeValue(forKey: $0) } ?? ""
                 selectedProcess = nil
+                showReflections = false
                 expandedProcesses.removeAll()
                 stickerConversationID = nil
                 showStickerPicker = false
                 showAttachments = false
                 attachmentConversationID = nil
             }
+            .onChange(of: pushNotifications.pendingConversationID) { _, _ in
+                if scenePhase == .active { openNotificationIfKnown() }
+            }
             .sheet(isPresented: $showSettings) { SettingsScreen() }
+            .sheet(isPresented: $showReflections) {
+                if let conversationID = store.selectedID {
+                    ReflectionSheet(conversationID: conversationID)
+                        .presentationDetents([.medium, .large])
+                        .presentationDragIndicator(.visible)
+                }
+            }
             .sheet(isPresented: $showConversations) { ConversationsScreen() }
             .sheet(isPresented: $showStickerPicker, onDismiss: { stickerConversationID = nil }) {
                 StickerPicker { sticker in
@@ -164,14 +189,24 @@ struct ChatScreen: View {
                 guard scenePhase == .active, let id = store.selectedID else { return }
                 await store.watchReplyStream(conversationID: id)
             }
+            .task(id: reflectionPollID) { await watchReflections() }
             // iOS can suspend an app in the background. Restart the poll as
             // soon as the scene returns to the foreground and catch up by ID.
             .task(id: scenePhase) {
                 guard scenePhase == .active else { return }
+                pushNotifications.refresh(using: store)
+                openNotificationIfKnown()
                 var justOpened = true
                 while !Task.isCancelled {
-                    if store.configured && (justOpened || store.selectedID == nil) {
+                    let pendingID = pushNotifications.pendingConversationID
+                    if store.configured && (justOpened || store.selectedID == nil || pendingID != nil) {
                         await store.refreshConversations()
+                        guard !Task.isCancelled else { return }
+                        openNotificationIfKnown()
+                        if let pendingID, pushNotifications.pendingConversationID == pendingID {
+                            pushNotifications.pendingConversationID = nil
+                            store.errorText = "暂时找不到通知中的会话，请在会话列表中刷新。"
+                        }
                     }
                     if store.selectedID != nil && !Task.isCancelled {
                         await store.refreshMessages()
@@ -184,9 +219,105 @@ struct ChatScreen: View {
         }
     }
 
+    private func openNotificationIfKnown() {
+        guard let id = pushNotifications.pendingConversationID, store.configured,
+              let conversation = store.conversations.first(where: { $0.conversationID == id }) else { return }
+        pushNotifications.pendingConversationID = nil
+        showSettings = false
+        showConversations = false
+        showReflections = false
+        selectedProcess = nil
+        showStickerPicker = false
+        showAttachments = false
+        showFileImporter = false
+        if store.selectedID != id {
+            dismissComposerKeyboard()
+            store.select(conversation)
+        }
+        notificationScrollID &+= 1
+    }
+
+    @ViewBuilder
+    private var chatMenu: some View {
+        if store.selectedID != nil, store.configured {
+            Menu {
+                Button { showReflections = true } label: {
+                    Label(store.hasUnreadReflections ? "念头与记忆 · 有更新" : "念头与记忆", systemImage: "sparkles")
+                }
+                Button { showSettings = true } label: {
+                    Label("设置", systemImage: "gearshape")
+                }
+            } label: {
+                Image(systemName: "ellipsis.circle")
+                    .font(.title3)
+                    .overlay(alignment: .topTrailing) {
+                        if store.hasUnreadReflections {
+                            Circle().fill(Color.orange)
+                                .frame(width: 8, height: 8)
+                                .overlay(Circle().stroke(Color(uiColor: .systemBackground), lineWidth: 1))
+                                .offset(x: 2, y: -1)
+                        }
+                    }
+                    .frame(width: 40, height: 40)
+            }
+            .accessibilityLabel("更多")
+            .accessibilityValue(store.hasUnreadReflections ? "念头与记忆有更新" : "")
+        } else {
+            Button("设置") { showSettings = true }
+        }
+    }
+
+    private var reflectionPollID: [String] {
+        [store.selectedID ?? "", scenePhase == .active ? "active" : "inactive",
+         showSettings ? "settings" : (showReflections ? "reflections" : "chat")]
+    }
+
+    private func watchReflections() async {
+        guard !Task.isCancelled else { return }
+        guard scenePhase == .active else {
+            store.clearReflectionFeed()
+            return
+        }
+        guard !showSettings, let id = store.selectedID else { return }
+        while !Task.isCancelled && store.selectedID == id {
+            await store.refreshReflections(in: id)
+            let interval = store.reflectionFeed == .unavailable ? 120 : (showReflections ? 6 : 20)
+            do { try await Task.sleep(for: .seconds(interval)) }
+            catch { return }
+        }
+    }
+
     private var messageList: some View {
         let items = timelineItems
-        return ScrollViewReader { proxy in
+        return GeometryReader { viewport in
+            messageHistory(items, viewportHeight: viewport.size.height)
+                .id(store.selectedID)
+        }
+    }
+
+    private func historyBackground(viewportHeight: CGFloat) -> some View {
+        GeometryReader { content in
+            let frame = content.frame(in: .scrollView)
+            let position = HistoryPosition(top: frame.minY, distanceToBottom: frame.maxY - viewportHeight)
+            Color.clear
+                .contentShape(Rectangle())
+                .onTapGesture { dismissComposerKeyboard() }
+                .accessibilityHidden(true)
+                .onChange(of: position) { previous, current in
+                    // Scrolling toward older rows moves both edges down, even
+                    // after a flick. Appending a paragraph moves only the bottom.
+                    if current.distanceToBottom <= 12 {
+                        if !followsLatest { followsLatest = true }
+                    } else if followsLatest, current.top > previous.top,
+                              current.distanceToBottom > previous.distanceToBottom {
+                        followsLatest = false
+                    }
+                }
+        }
+    }
+
+    private func messageHistory(_ items: [TimelineItem], viewportHeight: CGFloat) -> some View {
+        ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 12) {
                     ForEach(items) { item in timelineRow(item) }
@@ -215,14 +346,14 @@ struct ChatScreen: View {
                         .frame(maxWidth: .infinity, alignment: .trailing)
                     }
                     Color.clear
-                        .frame(height: 1)
+                        .frame(height: 16)
                         .id(Self.messageListBottomID)
                 }
-                .padding()
+                .padding([.horizontal, .top])
+                .frame(maxWidth: .infinity, minHeight: viewportHeight, alignment: .top)
+                .background { historyBackground(viewportHeight: viewportHeight) }
             }
-            .scrollDismissesKeyboard(.immediately)
-            .contentShape(Rectangle())
-            .onTapGesture { dismissComposerKeyboard() }
+            .scrollDismissesKeyboard(.never)
             .background {
                 GeometryReader { geometry in
                     ZStack {
@@ -239,15 +370,19 @@ struct ChatScreen: View {
                 }
                 .allowsHitTesting(false)
             }
-            .task(id: store.selectedID) {
+            .task(id: [store.selectedID ?? "", String(notificationScrollID)]) {
                 guard store.selectedID != nil else { return }
+                followsLatest = true
                 await Task.yield()
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, followsLatest else { return }
                 proxy.scrollTo(Self.messageListBottomID, anchor: .bottom)
             }
             .onChange(of: items.last?.scrollKey) { _, _ in
+                guard followsLatest else { return }
+                let conversationID = store.selectedID
                 Task { @MainActor in
                     await Task.yield()
+                    guard store.selectedID == conversationID, followsLatest else { return }
                     withAnimation {
                         proxy.scrollTo(Self.messageListBottomID, anchor: .bottom)
                     }
@@ -310,7 +445,15 @@ struct ChatScreen: View {
                 replies[anchor, default: []].append(message)
             }
         }
-        let grouped = Dictionary(grouping: store.activities) { processForEvent($0).id }
+        let visibleEvents = store.activities.filter { event in
+            guard event.conversationID == store.selectedID else { return false }
+            guard event.isRecall else { return true }
+            // Activity and message pages may arrive independently. Wait for
+            // an anchored reply rather than showing an orphaned memory row.
+            guard let anchor = event.messageID else { return false }
+            return replies[anchor] != nil && event.canDisplayInProcess
+        }
+        let grouped = Dictionary(grouping: visibleEvents) { processForEvent($0).id }
         var items: [TimelineItem] = []
         for message in messages {
             var turn: TimelineProcess?
@@ -434,6 +577,7 @@ struct ChatScreen: View {
                         fallback: .secondarySystemBackground
                     ).opacity(appearance.bubbleOpacity))
             }
+            .contentShape(Rectangle())
             .frame(maxWidth: 320, alignment: mine ? .trailing : .leading)
     }
 
@@ -441,7 +585,7 @@ struct ChatScreen: View {
     private func processCard(_ turn: TimelineProcess, thinking: Bool) -> some View {
         let thoughts = turn.legacyThoughts
         if !turn.events.isEmpty || !thoughts.isEmpty || turn.isLive || thinking {
-            InlineProcessCard(events: turn.events, legacyThoughts: thoughts, thinking: thinking,
+            InlineProcessCard(records: ProcessRecords(turn.events), legacyThoughts: thoughts, thinking: thinking,
                               expanded: expandedProcesses.contains(turn.id)) {
                 if !expandedProcesses.insert(turn.id).inserted { expandedProcesses.remove(turn.id) }
             } showDetails: {
@@ -761,33 +905,121 @@ private func processLabel(_ events: [ActivityEvent]) -> String {
     return "已思考 \(Int(endDate.timeIntervalSince(startDate).rounded())) 秒"
 }
 
-private struct InlineProcessCard: View {
+private extension ActivityEvent {
+    var isRecall: Bool { type == "memory_recall" }
+
+    var canDisplayInProcess: Bool {
+        guard isRecall else { return true }
+        // A recall belongs to the triggering App message, never to a nearby
+        // timestamp, another session, or the temporary reflections sheet.
+        guard let anchor = messageID, !anchor.isEmpty, status == nil || status == "offered",
+              let detail, !detail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+        return source == "ob" || source == "history"
+    }
+}
+
+// The same split drives the compact card and the detail sheet. Keep all
+// activity in the cache for cursor continuity, even if a recall is repeated.
+private struct ProcessRecords {
     let events: [ActivityEvent]
+    let memories: [ActivityEvent]
+
+    init(_ records: [ActivityEvent]) {
+        events = records.filter { !$0.isRecall }
+        var seen = Set<String>()
+        memories = records.filter { record in
+            guard record.isRecall, record.canDisplayInProcess,
+                  let source = record.source, let detail = record.detail else { return false }
+            return seen.insert(source + "|" + detail).inserted
+        }
+    }
+}
+
+private struct RecalledMemoryCard: View {
+    let event: ActivityEvent
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 5) {
+                Label("浮现的记忆", systemImage: "book.closed")
+                    .font(.footnote.weight(.semibold))
+                Spacer(minLength: 4)
+                Text(event.source == "ob" ? "OB" : "旧聊天")
+                    .font(.caption.weight(.medium))
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(Color.indigo.opacity(0.10), in: Capsule())
+            }
+            .foregroundStyle(Color.indigo)
+            if let detail = event.detail {
+                Text(verbatim: detail)
+                    .font(.subheadline)
+                    .lineSpacing(3)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Text("本轮已递给琢")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        .padding(.horizontal, 13)
+        .padding(.vertical, 11)
+        .background(Color.indigo.opacity(0.08), in: RoundedRectangle(cornerRadius: 14))
+        .background(Color(uiColor: .systemBackground), in: RoundedRectangle(cornerRadius: 14))
+        .overlay(RoundedRectangle(cornerRadius: 14).stroke(Color.indigo.opacity(0.14), lineWidth: 1))
+        .privacySensitive()
+    }
+}
+
+private struct InlineProcessCard: View {
+    let records: ProcessRecords
     let legacyThoughts: [String]
     let thinking: Bool
     let expanded: Bool
     let toggle: () -> Void
     let showDetails: () -> Void
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Button(action: toggle) {
-                HStack(spacing: 5) {
-                    Image(systemName: "sparkles")
-                    Text(thinking ? "思考中…" : processLabel(events))
-                    Image(systemName: expanded ? "chevron.down" : "chevron.right")
-                        .font(.caption2.weight(.medium))
-                }
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
-                .frame(minHeight: 32)
-                .contentShape(Rectangle())
+    private var heading: some View {
+        let events = records.events
+        let memories = records.memories
+        let memoryOnly = !memories.isEmpty && events.isEmpty && legacyThoughts.isEmpty
+        return HStack(spacing: 5) {
+            if memoryOnly {
+                Label("浮现的记忆", systemImage: "book.closed").foregroundStyle(Color.indigo)
+            } else {
+                Image(systemName: "sparkles")
+                Text(thinking ? "思考中…" : processLabel(events))
             }
-            .buttonStyle(.plain)
-            .accessibilityValue(expanded ? "已展开" : "已收起")
-            .accessibilityHint("思考与行动")
+            if !memories.isEmpty && (!memoryOnly || memories.count > 1) {
+                Text("·")
+                HStack(spacing: 4) {
+                    if !memoryOnly { Image(systemName: "book.closed") }
+                    Text("\(memories.count) 条记忆")
+                }
+                .font(.footnote.weight(.medium))
+                .foregroundStyle(Color.indigo)
+            }
+            Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                .font(.caption2.weight(.medium))
+        }
+        .font(.subheadline)
+        .foregroundStyle(.secondary)
+        .frame(minHeight: 32)
+        .contentShape(Rectangle())
+    }
+
+    var body: some View {
+        let memories = records.memories
+        VStack(alignment: .leading, spacing: 4) {
+            Button(action: toggle) { heading }
+                .buttonStyle(.plain)
+                .accessibilityValue(expanded ? "已展开" : "已收起")
+                .accessibilityHint(memories.isEmpty ? "思考与行动" : "查看本轮浮现的记忆")
             if expanded {
-                let visible = events.filter { $0.type != "processing" }
+                ForEach(memories) { memory in
+                    RecalledMemoryCard(event: memory)
+                }
+                let visible = records.events.filter { $0.type != "processing" }
                 VStack(alignment: .leading, spacing: 8) {
                     ForEach(visible) { event in
                         if event.type == "reasoning" || event.type == "reasoning_delta" {
@@ -809,11 +1041,11 @@ private struct InlineProcessCard: View {
                             .textSelection(.enabled)
                             .fixedSize(horizontal: false, vertical: true)
                     }
-                    if visible.isEmpty && legacyThoughts.isEmpty {
+                    if visible.isEmpty && legacyThoughts.isEmpty && memories.isEmpty {
                         Text(thinking ? "等待思考或工具记录…" : "暂无可展示的过程内容。")
                             .foregroundStyle(.secondary)
                     }
-                    if !visible.isEmpty {
+                    if !visible.isEmpty || !memories.isEmpty {
                         Button(action: showDetails) { Text("查看过程详情").underline() }
                             .buttonStyle(.plain)
                             .foregroundStyle(.secondary)
@@ -822,7 +1054,9 @@ private struct InlineProcessCard: View {
                 .font(.footnote)
                 .padding(.horizontal, 12)
                 .padding(.vertical, 9)
-                .background(Color(uiColor: .secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12))
+                .background(visible.isEmpty && legacyThoughts.isEmpty && !memories.isEmpty
+                            ? Color.clear : Color(uiColor: .secondarySystemBackground),
+                            in: RoundedRectangle(cornerRadius: 12))
             }
         }
         .frame(maxWidth: 320, alignment: .leading)
@@ -842,9 +1076,13 @@ private struct ProcessSheet: View {
     @Environment(\.dismiss) private var dismiss
     let selection: ProcessSelection
 
-    private var events: [ActivityEvent] {
-        store.activities.filter { selection.matches($0) }.sorted { $0.seq < $1.seq }
+    private var records: ProcessRecords {
+        ProcessRecords(store.activities.filter {
+            $0.conversationID == store.selectedID && selection.matches($0)
+        }.sorted { $0.seq < $1.seq })
     }
+
+    private var events: [ActivityEvent] { records.events }
 
     // Keep every observed event, in the order persisted by the adapter.
     // In particular, do not hide a start event merely because another event
@@ -982,12 +1220,16 @@ private struct ProcessSheet: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
+                    let memories = records.memories
+                    ForEach(memories) { memory in
+                        RecalledMemoryCard(event: memory)
+                    }
                     if let processing = events.last(where: { $0.type == "processing" }) {
                         Text(processing.title).font(.caption).foregroundStyle(.secondary)
                         Text("用时包含工具处理和网络等待").font(.caption).foregroundStyle(.secondary)
                     }
                     let legacy = legacyThoughts
-                    if legacy.isEmpty && !events.contains(where: {
+                    if (memories.isEmpty || !events.isEmpty) && legacy.isEmpty && !events.contains(where: {
                         ($0.type == "reasoning_delta" || $0.type == "reasoning") && !($0.detail ?? "").isEmpty
                     }) {
                         Text("暂未收到可展示的思考内容；可能尚未接入，或上游没有提供。")
@@ -1117,6 +1359,162 @@ private struct ChatFile: View {
     }
 }
 
+private struct ReflectionSheet: View {
+    @EnvironmentObject private var store: ChatStore
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
+    let conversationID: String
+    @State private var filter: ChatReflection.Kind?
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                Picker("查看内容", selection: $filter) {
+                    Text("全部").tag(Optional<ChatReflection.Kind>.none)
+                    Text("念头").tag(Optional(ChatReflection.Kind.thought))
+                    Text("记忆").tag(Optional(ChatReflection.Kind.memory))
+                }
+                .pickerStyle(.segmented)
+                .padding(.horizontal)
+                .padding(.vertical, 8)
+
+                if scenePhase == .active, store.selectedID == conversationID {
+                    feed
+                } else {
+                    Color.clear
+                }
+            }
+            .navigationTitle("念头与记忆")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .topBarTrailing) { Button("完成") { dismiss() } } }
+        }
+    }
+
+    @ViewBuilder
+    private var feed: some View {
+        switch store.reflectionFeed {
+        case .loading:
+            ProgressView("正在查看最近两小时…").frame(maxWidth: .infinity, maxHeight: .infinity)
+        case .unavailable, .failed:
+            ContentUnavailableView {
+                Label("暂时无法查看", systemImage: "arrow.triangle.2.circlepath")
+            } description: {
+                if store.reflectionFeed == .unavailable {
+                    Text("电脑端暂未提供这段会话的念头与记忆。")
+                } else {
+                    Text("念头与记忆同步失败，请稍后再试。")
+                }
+            } actions: {
+                Button("重试") { Task { await store.refreshReflections(in: conversationID) } }
+            }
+        case .ready(let items):
+            let visible = items.filter { filter == nil || $0.kind == filter }
+            if visible.isEmpty {
+                ContentUnavailableView {
+                    Label(emptyTitle, systemImage: filter == .memory ? "book.closed" : "sparkles")
+                } description: {
+                    Text("这里只显示本次会话近两小时的内容。电脑端重启后会清空。")
+                }
+            } else {
+                List {
+                    Section {
+                        ForEach(visible) { item in
+                            ReflectionRow(item: item, origin: quote(item.originMessageID),
+                                          offered: quote(item.offeredMessageID))
+                        }
+                    } header: {
+                        Text("本次会话 · 近两小时").textCase(nil)
+                    } footer: {
+                        Text("念头是聊过之后留下的联想。记忆来自 OB 或旧聊天。递给琢的内容只供参考，他不一定会提起。这里最多显示 30 条，电脑端重启后清空。")
+                    }
+                }
+                .listStyle(.insetGrouped)
+                .refreshable { await store.refreshReflections(in: conversationID) }
+                .onChange(of: visible.map(\.readKey), initial: true) { _, keys in
+                    store.markReflectionsRead(keys, in: conversationID)
+                }
+            }
+        }
+    }
+
+    private var emptyTitle: String {
+        switch filter {
+        case .thought: return "还没有留下念头"
+        case .memory: return "还没有浮现的记忆"
+        case nil: return "还没有念头或记忆"
+        }
+    }
+
+    // Use only an exact message ID in the current chat. Never guess by time.
+    private func quote(_ id: String?) -> String? {
+        guard let id, let message = store.messages.last(where: {
+            $0.conversationID == conversationID && $0.messageID == id && $0.role == "user"
+        }) else { return nil }
+        let text = message.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return nil }
+        return text.count > 64 ? String(text.prefix(64)) + "…" : text
+    }
+}
+
+private struct ReflectionRow: View {
+    let item: ChatReflection
+    let origin: String?
+    let offered: String?
+
+    private var title: String {
+        switch item.source {
+        case .dialogue: return "念头"
+        case .ob: return "记忆 · OB"
+        case .history: return "记忆 · 旧聊天"
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            HStack(spacing: 7) {
+                Image(systemName: item.kind == .thought ? "sparkles" : "book.closed")
+                    .foregroundStyle(item.kind == .thought ? Color.teal : Color.indigo)
+                Text(title).fontWeight(.semibold)
+                Spacer(minLength: 4)
+                if let created = processDate(item.createdAt) {
+                    Text(created, style: .time).foregroundStyle(.secondary).monospacedDigit()
+                }
+            }
+            .font(.subheadline)
+            Text(verbatim: item.text)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+            if let origin {
+                contextLine("你说", quote: origin)
+            }
+            if item.status == .offered, item.offeredMessageID != item.originMessageID, let offered {
+                contextLine("后来你说", quote: offered)
+            }
+            HStack(spacing: 5) {
+                if item.status == .offered {
+                    Label("已递给琢", systemImage: "paperplane")
+                    if item.offeredAt != item.createdAt, let time = item.offeredAt.flatMap(processDate) {
+                        Text(time, style: .time).monospacedDigit()
+                    }
+                } else {
+                    Label("暂存中", systemImage: "clock")
+                }
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+        }
+        .padding(.vertical, 7)
+        .privacySensitive()
+    }
+
+    private func contextLine(_ label: String, quote: String) -> some View {
+        Text(verbatim: "\(label)「\(quote)」")
+            .font(.footnote)
+            .foregroundStyle(.secondary)
+            .lineLimit(2)
+    }
+}
+
 struct ConversationsScreen: View {
     @EnvironmentObject private var store: ChatStore
     @EnvironmentObject private var appearance: ChatAppearance
@@ -1160,9 +1558,53 @@ struct ConversationsScreen: View {
     }
 }
 
+private struct PushNotificationSettings: View {
+    @EnvironmentObject private var store: ChatStore
+    @EnvironmentObject private var push: PushNotificationCoordinator
+    @Environment(\.openURL) private var openURL
+
+    var body: some View {
+        Section {
+            Toggle("收到琢的新消息时通知我", isOn: Binding(
+                get: { push.isEnabled },
+                set: { push.setEnabled($0, using: store) }
+            ))
+            registrationStatus.font(.footnote)
+            if case .failed = push.status {
+                Button("重试") { push.refresh(using: store, askPermission: push.isEnabled) }
+            }
+            if push.permissionDenied, let url = URL(string: UIApplication.openNotificationSettingsURLString) {
+                Button("前往系统通知设置") { openURL(url) }
+            }
+        } header: {
+            Text("消息通知")
+        } footer: {
+            Text("切到后台或锁屏后接收提醒。打开琢时，新消息直接显示在聊天中。")
+        }
+    }
+
+    @ViewBuilder
+    private var registrationStatus: some View {
+        switch push.status {
+        case .off: Text("已关闭").foregroundStyle(.secondary)
+        case .checking: Text("正在检查通知权限…").foregroundStyle(.secondary)
+        case .waitingForApple: Text("正在向 Apple 注册这台设备…").foregroundStyle(.secondary)
+        case .registering: Text("正在向电脑端注册…").foregroundStyle(.secondary)
+        case .unregistering: Text("正在从电脑端注销…").foregroundStyle(.secondary)
+        case .denied: Text("系统已禁止琢发送通知。").foregroundStyle(.orange)
+        case .registered(let quiet):
+            Label(quiet ? "已注册，系统未启用横幅提醒" : "已注册", systemImage: "checkmark.circle")
+                .foregroundStyle(.green)
+        case .failed(let message):
+            Text(message).foregroundStyle(.red)
+        }
+    }
+}
+
 struct SettingsScreen: View {
     @EnvironmentObject private var store: ChatStore
     @EnvironmentObject private var appearance: ChatAppearance
+    @EnvironmentObject private var pushNotifications: PushNotificationCoordinator
     @Environment(\.dismiss) private var dismiss
     @State private var server = ""
     @State private var token = ""
@@ -1187,6 +1629,7 @@ struct SettingsScreen: View {
                 } footer: {
                     Text("凭证保存在本机钥匙串中。需要远程连接时，请使用可访问的安全地址。")
                 }
+                PushNotificationSettings()
                 Section {
                     ColorPicker("系统颜色", selection: colorBinding(\.systemHex, fallback: .systemTeal), supportsOpacity: false)
                     ColorPicker("聊天背景颜色", selection: colorBinding(\.backgroundHex, fallback: .systemBackground), supportsOpacity: false)
@@ -1241,14 +1684,21 @@ struct SettingsScreen: View {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("保存") {
                         do {
+                            let previousConnection = store.pushConnectionVersion
                             try store.saveSettings(server: server, token: token)
+                            if previousConnection != store.pushConnectionVersion {
+                                pushNotifications.refresh(using: store)
+                            }
                             dismiss()
                             Task { await store.refreshConversations() }
                         } catch { self.error = error.localizedDescription }
                     }
                 }
             }
-            .onAppear { server = store.server; token = Credentials.load() }
+            .onAppear {
+                server = store.server
+                token = Credentials.load()
+            }
             .onChange(of: selectedPhoto) { _, item in
                 guard let item else { return }
                 Task {

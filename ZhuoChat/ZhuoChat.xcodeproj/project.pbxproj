@@ -19,6 +19,7 @@
 "isa" = "PBXResourcesBuildPhase";
 "files" = (
 "AA00000000000000000000A2",
+"D4B6B4FAD769F1926698802F",
 );
 "buildActionMask" = "2147483647";
 "runOnlyForDeploymentPostprocessing" = "0";
@@ -93,9 +94,57 @@
 "isa" = "PBXBuildFile";
 "fileRef" = "FF961EDF955F2067B1BCFCBD";
 };
+"E1D2C3B4A5968778695A4B3C" = {
+"isa" = "PBXBuildFile";
+"fileRef" = "F0A8D1C2B3E4F56789012345";
+};
+"C1D2E3F4A5B6C7D8E9F0A1B2" = {
+"isa" = "PBXFileReference";
+"lastKnownFileType" = "text.plist.entitlements";
+"path" = "Support/ZhuoChat.entitlements";
+"sourceTree" = "<group>";
+};
+"F0A8D1C2B3E4F56789012345" = {
+"isa" = "PBXFileReference";
+"lastKnownFileType" = "sourcecode.swift";
+"path" = "PushNotifications.swift";
+"sourceTree" = "<group>";
+};
+"BA7C192B0B014A73084930FE" = {
+"isa" = "PBXFileReference";
+"lastKnownFileType" = "sourcecode.swift";
+"path" = "AssistantReply.swift";
+"sourceTree" = "<group>";
+};
+"BE51A69902236C458ECD56A0" = {
+"isa" = "PBXBuildFile";
+"fileRef" = "BA7C192B0B014A73084930FE";
+};
+"F5DE9D4F390BD809DFEABA20" = {
+"isa" = "PBXFileReference";
+"lastKnownFileType" = "sourcecode.swift";
+"path" = "StickerPicker.swift";
+"sourceTree" = "<group>";
+};
+"FBC9C4BD09A31D43D1E75C31" = {
+"isa" = "PBXBuildFile";
+"fileRef" = "F5DE9D4F390BD809DFEABA20";
+};
+"F639B46DEACD07D25CD4FA60" = {
+"isa" = "PBXFileReference";
+"lastKnownFileType" = "folder";
+"path" = "Resources/Stickers";
+"sourceTree" = "<group>";
+};
+"D4B6B4FAD769F1926698802F" = {
+"isa" = "PBXBuildFile";
+"fileRef" = "F639B46DEACD07D25CD4FA60";
+};
 "25A6634263C1B1F6FC4697A0" = {
 "isa" = "PBXGroup";
 "children" = (
+"BA7C192B0B014A73084930FE",
+"F5DE9D4F390BD809DFEABA20",
 "1896A57BD988086939DBE137",
 "5A94577CE448455815701060",
 "B974C6821FA5FE8924E87234",
@@ -103,6 +152,7 @@
 "86D8364897D092654A87E164",
 "6FCB59B1298DEC3851C80DFF",
 "FF961EDF955F2067B1BCFCBD",
+"F0A8D1C2B3E4F56789012345",
 );
 "path" = "Sources";
 "sourceTree" = "<group>";
@@ -127,6 +177,8 @@
 "children" = (
 "25A6634263C1B1F6FC4697A0",
 "AA00000000000000000000A1",
+"F639B46DEACD07D25CD4FA60",
+"C1D2E3F4A5B6C7D8E9F0A1B2",
 "0A3E27B8CA818264D75C8D81",
 );
 "sourceTree" = "<group>";
@@ -134,6 +186,8 @@
 "878A52FC5FF6A57D50B7B870" = {
 "isa" = "PBXSourcesBuildPhase";
 "files" = (
+"BE51A69902236C458ECD56A0",
+"FBC9C4BD09A31D43D1E75C31",
 "415576AF84380C5298032EC4",
 "6F7837BF6C1AEA388F615D37",
 "2CCF17AB13F0D07B7D504824",
@@ -141,6 +195,7 @@
 "7C4120CA5AC4FC3BE8DBB9FB",
 "7B86BD38627705916DE95797",
 "B8E01901C2308242FDE5C41A",
+"E1D2C3B4A5968778695A4B3C",
 );
 "buildActionMask" = "2147483647";
 "runOnlyForDeploymentPostprocessing" = "0";
@@ -160,6 +215,8 @@
 "LD_RUNPATH_SEARCH_PATHS" = "$(inherited) @executable_path/Frameworks";
 "ASSETCATALOG_COMPILER_APPICON_NAME" = "AppIcon";
 "ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME" = "AccentColor";
+"CODE_SIGN_ENTITLEMENTS" = "Support/ZhuoChat.entitlements";
+"APS_ENVIRONMENT" = "development";
 };
 };
 "DD75E2CB1C510A828AC72D96" = {
@@ -177,6 +234,8 @@
 "LD_RUNPATH_SEARCH_PATHS" = "$(inherited) @executable_path/Frameworks";
 "ASSETCATALOG_COMPILER_APPICON_NAME" = "AppIcon";
 "ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME" = "AccentColor";
+"CODE_SIGN_ENTITLEMENTS" = "Support/ZhuoChat.entitlements";
+"APS_ENVIRONMENT" = "production";
 };
 };
 "DA6C49DB5A7137BA75102BE3" = {

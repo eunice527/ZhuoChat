@@ -36,6 +36,13 @@ private struct CacheSnapshot: Codable {
     var pendingConversation: PendingConversation?
 }
 
+enum ReflectionFeed: Equatable {
+    case loading
+    case ready([ChatReflection])
+    case unavailable
+    case failed
+}
+
 @MainActor
 final class ChatStore: ObservableObject {
     @Published var server: String = UserDefaults.standard.string(forKey: "serverURL") ?? ""
@@ -45,6 +52,13 @@ final class ChatStore: ObservableObject {
     @Published private(set) var streamingReply: ChatMessage?
     private var streamRunID: UUID?
     @Published var activities: [ActivityEvent] = []
+    @Published private(set) var reflectionFeed = ReflectionFeed.loading
+    private var reflectionRequestID: UUID?
+    // Persist only opaque IDs and their status, scoped to this connection and chat.
+    private static let readKey = "reflections.readByConversation"
+    @Published private var readReflections = UserDefaults.standard.dictionary(
+        forKey: ChatStore.readKey
+    ) as? [String: [String]] ?? [:]
     @Published private(set) var outbox: [PendingMessage] = []
     @Published private(set) var activeDeliveryID: String?
     @Published private(set) var isDelivering = false
@@ -60,6 +74,8 @@ final class ChatStore: ObservableObject {
     private var conversationListVersion: UInt64 = 0
     // Ignore responses from requests started before connection settings changed.
     private var connectionVersion: UInt64 = 0
+    // Saving unchanged settings should not re-register a device.
+    private(set) var pushConnectionVersion: UInt64 = 0
     private var statusPollOffset = 0
     private var deliveryTask: Task<Void, Never>?
     private var deliveryRunID: UUID?
@@ -83,7 +99,14 @@ final class ChatStore: ObservableObject {
         conversations = saved.conversations
         cache = saved.messages
         messageCursors = saved.messageCursors ?? saved.messages.mapValues { $0.map(\.seq).max() ?? 0 }
-        activityCache = saved.activities ?? [:]
+        // Do not let a foreign event from an older cache move this room's
+        // cursor or expose a different conversation's recalled text.
+        for (room, records) in saved.activities ?? [:] {
+            var seen = Set<String>()
+            activityCache[room] = records.filter {
+                $0.conversationID == room && seen.insert($0.eventID).inserted
+            }
+        }
         selectedID = saved.selectedID
         outbox = saved.outbox ?? saved.pending.map { [$0] } ?? []
         pendingConversation = saved.pendingConversation
@@ -139,6 +162,12 @@ final class ChatStore: ObservableObject {
         try Credentials.save(trimmedToken)
         connectionVersion &+= 1
         streamingReply = nil
+        clearReflectionFeed()
+        if server != trimmedServer || tokenChanged {
+            pushConnectionVersion = connectionVersion
+            readReflections = [:]
+            UserDefaults.standard.removeObject(forKey: Self.readKey)
+        }
         if tokenChanged {
             // A corrected credential may resolve a previous authorization error.
             outbox = outbox.map { item in
@@ -160,6 +189,11 @@ final class ChatStore: ObservableObject {
         connectionText = "准备连接"
         errorText = nil
         saveCache()
+    }
+
+    func syncPushNotifications(deviceToken: String, environment: String, enabled: Bool) async throws {
+        guard let backend = backend() else { throw APIError(message: "请先保存电脑地址和连接凭证。") }
+        try await backend.registerAPNsDevice(deviceToken: deviceToken, environment: environment, enabled: enabled)
     }
 
     func refreshConversations() async {
@@ -191,7 +225,10 @@ final class ChatStore: ObservableObject {
     }
 
     private func display(_ conversation: Conversation) {
-        if selectedID != conversation.conversationID { streamingReply = nil }
+        if selectedID != conversation.conversationID {
+            streamingReply = nil
+            clearReflectionFeed()
+        }
         selectedID = conversation.conversationID
         activitySyncWarning = nil
         messages = cache[conversation.conversationID] ?? []
@@ -304,6 +341,49 @@ final class ChatStore: ObservableObject {
                 backoff = min(30, backoff * 2)
             }
         }
+    }
+
+    var hasUnreadReflections: Bool {
+        guard let selectedID, case .ready(let items) = reflectionFeed else { return false }
+        let seen = Set(readReflections[selectedID] ?? [])
+        return items.contains { !seen.contains($0.readKey) }
+    }
+
+    func markReflectionsRead(_ keys: [String], in conversationID: String) {
+        guard selectedID == conversationID, !keys.isEmpty,
+              case .ready(let items) = reflectionFeed else { return }
+        let seen = Set(readReflections[conversationID] ?? []).union(keys)
+        let current = items.map(\.readKey).filter { seen.contains($0) }
+        guard current != readReflections[conversationID] else { return }
+        readReflections[conversationID] = current
+        UserDefaults.standard.set(readReflections, forKey: Self.readKey)
+    }
+
+    func clearReflectionFeed() {
+        reflectionRequestID = nil
+        reflectionFeed = .loading
+    }
+
+    // Do not block message sync or report a chat connection failure if an
+    // older gateway lacks this optional endpoint. A refresh replaces the
+    // entire short-lived feed, including removals and saved → offered changes.
+    func refreshReflections(in conversationID: String) async {
+        guard selectedID == conversationID, !Task.isCancelled, let backend = backend() else { return }
+        let requestID = UUID()
+        reflectionRequestID = requestID
+        let version = connectionVersion
+        let next: ReflectionFeed
+        do {
+            let items = try await backend.reflections(conversationID: conversationID)
+            next = .ready(items)
+        } catch let error as APIError where error.statusCode == 404 || error.statusCode == 405 {
+            next = .unavailable
+        } catch {
+            next = .failed
+        }
+        guard !Task.isCancelled, version == connectionVersion, selectedID == conversationID,
+              requestID == reflectionRequestID else { return }
+        if reflectionFeed != next { reflectionFeed = next }
     }
 
     func refreshMessages() async {

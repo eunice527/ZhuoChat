@@ -82,6 +82,44 @@ struct ActivityEvent: Codable, Identifiable, Hashable {
         case toolResultPreview = "tool_result_preview"
     }
 }
+
+// Ephemeral, display-only records. These never enter chat history or the outbox.
+struct ChatReflection: Decodable, Identifiable, Equatable {
+    enum Kind: String, Decodable, Hashable { case thought, memory }
+    enum Source: String, Decodable { case dialogue, ob, history }
+    enum Status: String, Decodable { case saved, offered }
+
+    let id: UUID
+    let kind: Kind
+    let source: Source
+    let status: Status
+    let text: String
+    let createdAt: String
+    let originMessageID: String?
+    let offeredAt: String?
+    let offeredMessageID: String?
+
+    // A previously seen thought can be offered on a later turn.
+    var readKey: String { id.uuidString + "." + status.rawValue }
+
+    enum CodingKeys: String, CodingKey {
+        case id, kind, source, status, text
+        case createdAt = "created_at"
+        case originMessageID = "origin_message_id"
+        case offeredAt = "offered_at"
+        case offeredMessageID = "offered_message_id"
+    }
+}
+private struct ReflectionList: Decodable {
+    let conversationID: String
+    let items: [ChatReflection]
+
+    enum CodingKeys: String, CodingKey {
+        case conversationID = "conversation_id"
+        case items
+    }
+}
+
 struct ReplySnapshot: Decodable {
     let cursor: String
     let preview: ChatMessage?
@@ -108,6 +146,17 @@ struct MessageList: Decodable {
 }
 struct SendResult: Decodable { let message: ChatMessage; let duplicate: Bool }
 struct MessageDetail: Decodable { let message: ChatMessage }
+struct APNsDeviceRegistration: Encodable {
+    let deviceToken: String
+    let environment: String
+    let enabled: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case deviceToken = "device_token"
+        case environment, enabled
+    }
+}
+struct APNsDeviceRegistrationResult: Decodable { let registered: Bool }
 
 struct SendPayload: Encodable {
     let conversationID: String
@@ -122,12 +171,14 @@ struct SendPayload: Encodable {
 
 struct APIError: LocalizedError {
     let message: String
+    let statusCode: Int?
     // True only when the same request ID may safely be retried after an
     // uncertain transport or transient server failure.
     let retryable: Bool
-    init(message: String, retryable: Bool = false) {
+    init(message: String, retryable: Bool = false, statusCode: Int? = nil) {
         self.message = message
         self.retryable = retryable
+        self.statusCode = statusCode
     }
     var errorDescription: String? { message }
 }
@@ -217,9 +268,10 @@ struct Backend {
             throw APIError(message: "服务器没有返回有效响应")
         }
         guard (200..<300).contains(http.statusCode) else {
-            if http.statusCode == 401 { throw APIError(message: "连接凭证不正确") }
+            if http.statusCode == 401 { throw APIError(message: "连接凭证不正确", statusCode: 401) }
             throw APIError(message: "服务器返回错误（\(http.statusCode)）",
-                           retryable: http.statusCode == 408 || http.statusCode == 429 || http.statusCode >= 500)
+                           retryable: http.statusCode == 408 || http.statusCode == 429 || http.statusCode >= 500,
+                           statusCode: http.statusCode)
         }
         do { return try decoder.decode(T.self, from: data) }
         // The server may already have accepted the request. Retrying uses the same ID.
@@ -254,12 +306,44 @@ struct Backend {
         ])
     }
 
+    func registerAPNsDevice(deviceToken: String, environment: String, enabled: Bool) async throws {
+        let payload = APNsDeviceRegistration(deviceToken: deviceToken, environment: environment, enabled: enabled)
+        let result: APNsDeviceRegistrationResult = try await request(
+            "POST", path: ["v1", "push-devices", "apns"], body: encoder.encode(payload)
+        )
+        guard result.registered == enabled else {
+            throw APIError(message: enabled ? "电脑端未确认注册这台设备。" : "电脑端未确认关闭通知。")
+        }
+    }
+
 
     func events(conversationID: String, after: Int) async throws -> ActivityList {
-        try await request("GET", path: ["v1", "events"], query: [
+        let page: ActivityList = try await request("GET", path: ["v1", "events"], query: [
             URLQueryItem(name: "conversation_id", value: conversationID),
             URLQueryItem(name: "after", value: String(after))
         ])
+        // The activity cursor is independent of messages. A wrong-room or
+        // incomplete page must not push it past a later memory or tool event.
+        var cursor = after
+        for event in page.events {
+            guard event.conversationID == conversationID, event.seq > cursor else {
+                throw APIError(message: "过程记录与当前会话不匹配")
+            }
+            cursor = event.seq
+        }
+        guard cursor == page.nextCursor else { throw APIError(message: "过程记录分页不完整") }
+        return page
+    }
+
+    func reflections(conversationID: String) async throws -> [ChatReflection] {
+        let result: ReflectionList = try await request("GET", path: ["v1", "reflections"], query: [
+            URLQueryItem(name: "conversation_id", value: conversationID)
+        ])
+        guard result.conversationID == conversationID,
+              Set(result.items.map(\.id)).count == result.items.count else {
+            throw APIError(message: "念头与记忆信息不匹配")
+        }
+        return result.items
     }
 
     func media(mediaID: String) async throws -> Data {
