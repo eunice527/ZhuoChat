@@ -77,10 +77,8 @@ jobs:
             -configuration Release \
             -destination 'generic/platform=iOS' \
             -archivePath "$RUNNER_TEMP/ZhuoChat.xcarchive" \
-            -allowProvisioningUpdates \
-            -authenticationKeyPath "$RUNNER_TEMP/AuthKey.p8" \
-            -authenticationKeyID "$ASC_KEY_ID" \
-            -authenticationKeyIssuerID "$ASC_ISSUER_ID" \
+            CODE_SIGN_IDENTITY=- \
+            AD_HOC_CODE_SIGNING_ALLOWED=YES \
             DEVELOPMENT_TEAM="$TEAM_ID" \
             CODE_SIGN_STYLE=Automatic \
             PRODUCT_BUNDLE_IDENTIFIER="$BUNDLE_ID"
@@ -130,6 +128,24 @@ jobs:
             echo '::error::ipa 里找不到 AppIcon，上传必挂，先停'
             exit 1
           fi
+
+      - name: 核对推送签名和版本
+        env:
+          BUNDLE_ID: ${{ secrets.BUNDLE_ID }}
+        run: |
+          set -euo pipefail
+          dest=$(mktemp -d "$RUNNER_TEMP/apns-check.XXXXXX")
+          unzip -q "$RUNNER_TEMP"/export/*.ipa 'Payload/*.app/*' -d "$dest"
+          app="$dest/Payload/ZhuoChat.app"
+          codesign --verify --strict "$app"
+          codesign -d --entitlements - "$app" > "$dest/entitlements.plist"
+          security cms -D -i "$app/embedded.mobileprovision" > "$dest/profile.plist"
+          [[ "$(plutil -extract aps-environment raw -o - "$dest/entitlements.plist")" == production ]]
+          [[ "$(plutil -extract Entitlements.aps-environment raw -o - "$dest/profile.plist")" == production ]]
+          [[ "$(plutil -extract ZhuoAPNsEnvironment raw -o - "$app/Info.plist")" == production ]]
+          [[ "$(plutil -extract CFBundleIdentifier raw -o - "$app/Info.plist")" == "$BUNDLE_ID" ]]
+          [[ "$(plutil -extract CFBundleVersion raw -o - "$app/Info.plist")" == 6 ]]
+          echo '第 6 版生产推送权限和签名检查通过'
 
       - name: 上传 TestFlight
         env:
